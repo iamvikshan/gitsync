@@ -179,7 +179,7 @@ describe('#95 decoupled bidirectional comment sync', () => {
     const createCommentMock = mock(async () => {})
     ghClient.createIssue = createIssueMock
     ghClient.updateIssue = updateIssueMock
-    ghClient.issue.fetchIssueComments = mock(async () => [])
+    ghClient.issue.fetchIssueCommentsStrict = mock(async () => [])
     ghClient.issue.createIssueComment = createCommentMock
 
     await syncIssueCommentsOnly(glClient, ghClient)
@@ -254,7 +254,7 @@ describe('#95 decoupled bidirectional comment sync', () => {
     const createPRCommentMock = mock(async () => {})
     ghClient.createPullRequest = createPRMock
     ghClient.updatePullRequest = updatePRMock
-    ghClient.pullRequest.fetchPullRequestComments = mock(async () => [])
+    ghClient.pullRequest.fetchPullRequestCommentsStrict = mock(async () => [])
     ghClient.pullRequest.createPullRequestComment = createPRCommentMock
 
     await syncPRCommentsOnly(glClient, ghClient)
@@ -379,7 +379,7 @@ ${formatSyncMeta({ platform: 'github', type: 'issue', id: 7 })}`,
     ])
 
     const createCommentMock = mock(async () => {})
-    ghClient.issue.fetchIssueComments = mock(async () => [])
+    ghClient.issue.fetchIssueCommentsStrict = mock(async () => [])
     ghClient.issue.createIssueComment = createCommentMock
 
     await syncIssueCommentsOnly(glClient, ghClient)
@@ -470,14 +470,14 @@ ${formatSyncMeta({ platform: 'github', type: 'issue', id: 12 })}`,
     ])
 
     const createCommentMock = mock(async () => {})
-    ghClient.issue.fetchIssueComments = mock(async () => [])
+    ghClient.issue.fetchIssueCommentsStrict = mock(async () => [])
     ghClient.issue.createIssueComment = createCommentMock
 
     await syncIssueCommentsOnly(glClient, ghClient)
     expect(createCommentMock).toHaveBeenCalledTimes(1)
   })
 
-  test('IssueHelper uses octokit.paginate, falls back when absent, and isolates comment fetch failures', async () => {
+  test('IssueHelper uses octokit.paginate and isolates comment fetch failures', async () => {
     const config = buildConfig({
       ghIssues: true,
       ghIssueComments: true,
@@ -552,22 +552,9 @@ ${formatSyncMeta({ platform: 'github', type: 'issue', id: 12 })}`,
     expect(paginatedIssues[0]?.comments).toHaveLength(0)
     expect(paginatedIssues[1]?.comments).toHaveLength(1)
     expect(paginate).toHaveBeenCalledTimes(3)
-
-    // 2. Fallback path when octokit.paginate is not defined
-    const fallbackHelper = new IssueHelper(
-      { rest: { issues: { listForRepo, listComments } } } as never,
-      'github',
-      repo,
-      config,
-    )
-    const fallbackIssues = await fallbackHelper.syncIssues()
-    expect(fallbackIssues).toHaveLength(1)
-    expect(fallbackIssues[0]?.comments).toHaveLength(1)
-    expect(listForRepo).toHaveBeenCalledTimes(1)
-    expect(listComments).toHaveBeenCalledTimes(1)
   })
 
-  test('PullRequestHelper uses octokit.paginate, falls back when absent, and isolates per-PR failures', async () => {
+  test('PullRequestHelper uses octokit.paginate and isolates per-PR failures', async () => {
     const config = buildConfig({
       ghPRs: true,
       ghPRComments: true,
@@ -634,6 +621,12 @@ ${formatSyncMeta({ platform: 'github', type: 'issue', id: 12 })}`,
             },
           ]
         }
+        if (fn === listReviews) {
+          if (params.pull_number === 20) {
+            throw new Error('review rate limit')
+          }
+          return []
+        }
         if (params.issue_number === 20) {
           throw new Error('comment rate limit')
         }
@@ -664,23 +657,6 @@ ${formatSyncMeta({ platform: 'github', type: 'issue', id: 12 })}`,
     expect(paginatedPRs).toHaveLength(2)
     expect(paginatedPRs[0]?.comments).toHaveLength(0)
     expect(paginatedPRs[1]?.comments).toHaveLength(1)
-
-    const fallbackPRHelper = new PullRequestHelper(
-      {
-        rest: {
-          pulls: { list: listPRs, listReviews },
-          issues: { listComments },
-        },
-      } as never,
-      'github',
-      repo,
-      config,
-    )
-    const fallbackPRs = await fallbackPRHelper.syncPullRequests()
-    expect(fallbackPRs).toHaveLength(1)
-    expect(fallbackPRs[0]?.comments).toHaveLength(1)
-    expect(listPRs).toHaveBeenCalledTimes(1)
-    expect(listComments).toHaveBeenCalledTimes(1)
   })
 
   test('validateConfig requires GitLab token when only gitlab comments.enabled is true', async () => {
