@@ -86,6 +86,7 @@ export class GitLabClient implements IClient {
       this.repo,
       this.config,
       () => this.getProjectId(),
+      async () => (await this.resolveProjectInfo()).webUrl,
     )
     this.perms = new PermsHelper(
       this.gitlab,

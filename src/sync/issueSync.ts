@@ -1,24 +1,66 @@
-// src/sync/issues.ts
 import * as core from '@actions/core'
+import { Issue, IssueComparison, Comment } from '../../types'
 import { GitHubClient } from '../structures/GitHub'
-
-import { IssueComparison, Issue, Comment } from '../../types'
 import { GitLabClient } from '../structures/GitLab'
-import { getCommentSyncOptions, CommentFormatter } from '../utils/commentUtils'
+import { CommentFormatter, getCommentSyncOptions } from '../utils/commentUtils'
+import { LabelHelper } from '../utils/labelsUtils'
+import {
+  formatSyncMeta,
+  parseSyncMeta,
+  stripSyncFooter,
+  SyncPlatform,
+} from '../utils/syncMetadata'
 
-function arraysEqual(a: string[], b: string[]): boolean {
-  return a.length === b.length && a.every((val, index) => val === b[index])
+function findMatchingTargetIssue(
+  sourceIssue: Issue,
+  targetIssues: Issue[],
+  sourcePlatform?: SyncPlatform,
+  targetPlatform?: SyncPlatform,
+): Issue | undefined {
+  // Prefer hidden sync metadata match when source number is known
+  if (sourceIssue.number !== undefined) {
+    const byMeta = targetIssues.find(targetIssue => {
+      const meta = parseSyncMeta(targetIssue.body)
+      return (
+        meta?.type === 'issue' &&
+        meta.id === sourceIssue.number &&
+        (!sourcePlatform || meta.platform === sourcePlatform)
+      )
+    })
+    if (byMeta) return byMeta
+  }
+
+  // Reverse metadata match: source issue itself was synced from one of targetIssues
+  const sourceMeta = parseSyncMeta(sourceIssue.body)
+  if (
+    sourceMeta?.type === 'issue' &&
+    (!targetPlatform || sourceMeta.platform === targetPlatform)
+  ) {
+    const bySourceMeta = targetIssues.find(
+      targetIssue => targetIssue.number === sourceMeta.id,
+    )
+    if (bySourceMeta) return bySourceMeta
+  }
+
+  return targetIssues.find(
+    targetIssue => targetIssue.title === sourceIssue.title,
+  )
 }
 
 export function compareIssues(
   sourceIssues: Issue[],
   targetIssues: Issue[],
+  sourcePlatform?: SyncPlatform,
+  targetPlatform?: SyncPlatform,
 ): IssueComparison[] {
   const comparisons: IssueComparison[] = []
 
   for (const sourceIssue of sourceIssues) {
-    const targetIssue = targetIssues.find(
-      target => target.title === sourceIssue.title,
+    const targetIssue = findMatchingTargetIssue(
+      sourceIssue,
+      targetIssues,
+      sourcePlatform,
+      targetPlatform,
     )
 
     if (!targetIssue) {
@@ -26,31 +68,23 @@ export function compareIssues(
         sourceIssue,
         action: 'create',
       })
-      core.info(`Will create: "${sourceIssue.title}" (${sourceIssue.state})`)
       continue
     }
 
-    if (
-      sourceIssue.body !== targetIssue.body ||
-      sourceIssue.state !== targetIssue.state ||
-      !arraysEqual(sourceIssue.labels.toSorted(), targetIssue.labels.toSorted())
-    ) {
-      comparisons.push({
-        sourceIssue,
-        targetIssue,
-        action: 'update',
-      })
-      core.info(
-        `Will update: "${sourceIssue.title}" (${targetIssue.state} → ${sourceIssue.state})`,
-      )
-    } else {
-      comparisons.push({
-        sourceIssue,
-        targetIssue,
-        action: 'skip',
-      })
-      core.info(`Will skip: "${sourceIssue.title}" (already in sync)`)
-    }
+    const cleanSourceBody = stripSyncFooter(sourceIssue.body)
+    const cleanTargetBody = stripSyncFooter(targetIssue.body)
+
+    const needsUpdate =
+      sourceIssue.title !== targetIssue.title ||
+      cleanSourceBody !== cleanTargetBody ||
+      !LabelHelper.areLabelsEqual(sourceIssue.labels, targetIssue.labels) ||
+      sourceIssue.state !== targetIssue.state
+
+    comparisons.push({
+      sourceIssue,
+      targetIssue,
+      action: needsUpdate ? 'update' : 'skip',
+    })
   }
 
   return comparisons
@@ -62,19 +96,30 @@ export async function prepareSourceLink(
 ): Promise<string> {
   const repoInfo = await sourceClient.getRepoInfo()
   const isGitHub = sourceClient instanceof GitHubClient
-  const platform = isGitHub ? 'GitHub' : 'GitLab'
+  const platformLabel = isGitHub ? 'GitHub' : 'GitLab'
+  const platformKey: SyncPlatform = isGitHub ? 'github' : 'gitlab'
   const issuePath = isGitHub ? 'issues' : '-/issues'
+  const metaMarker =
+    sourceIssue.number !== undefined
+      ? `\n${formatSyncMeta({ platform: platformKey, type: 'issue', id: sourceIssue.number })}`
+      : ''
 
-  return `
----
+  return `---
 
-**📋 Synced from ${platform}**
+**Synced from ${platformLabel}**
 - **Original Issue**: [${sourceIssue.title}](${repoInfo.url}/${issuePath}/${sourceIssue.number})
 - **Repository**: [${repoInfo.owner}/${repoInfo.repo}](${repoInfo.url})
-- **Platform**: ${platform}
+- **Platform**: ${platformLabel}
 
-> 💬 **Note**: For the complete discussion history and comments, please refer to the original issue above.
-`
+> **Note**: For the complete discussion history and comments, please refer to the original issue above.${metaMarker}`
+}
+
+function buildSyncedIssueBody(
+  rawSourceBody: string,
+  sourceLink: string,
+): string {
+  const cleanBody = stripSyncFooter(rawSourceBody)
+  return cleanBody ? `${cleanBody}\n\n${sourceLink}` : sourceLink
 }
 
 export async function syncIssues(
@@ -82,50 +127,61 @@ export async function syncIssues(
   target: GitHubClient | GitLabClient,
 ): Promise<void> {
   try {
-    // Fetch issues from both repositories
     const sourceIssues = await source.syncIssues()
     const targetIssues = await target.syncIssues({ includeComments: false })
 
-    // Compare issues and determine required actions
-    const issueComparisons = compareIssues(sourceIssues, targetIssues)
+    const sourcePlatform: SyncPlatform =
+      source instanceof GitHubClient ? 'github' : 'gitlab'
+    const targetPlatform: SyncPlatform =
+      sourcePlatform === 'github' ? 'gitlab' : 'github'
 
-    // Log sync plan
-    core.info('\n🔍 Issue Sync Analysis:')
+    const issueComparisons = compareIssues(
+      sourceIssues,
+      targetIssues,
+      sourcePlatform,
+      targetPlatform,
+    )
+
+    core.info('Issue Sync Analysis:')
     logSyncPlan(issueComparisons)
+    const commentSyncOptions = getCommentSyncOptions(
+      source.config,
+      'issues',
+      sourcePlatform,
+    )
 
-    // Check if there are any actions to perform
-    const hasActions = issueComparisons.some(c => c.action !== 'skip')
-
-    if (!hasActions) {
-      core.info('✓ Issue synchronization completed')
+    const hasEntityActions = issueComparisons.some(c => c.action !== 'skip')
+    if (!hasEntityActions && !commentSyncOptions.enabled) {
+      core.info('Issue synchronization completed')
       return
     }
 
-    // Group detailed operations under collapsible section
-    core.startGroup('🔄 Issue Operations')
+    core.startGroup('Issue Operations')
 
-    // Process each issue according to its required action
     for (const comparison of issueComparisons) {
       try {
         switch (comparison.action) {
           case 'create': {
-            core.info(`🆕 Creating: "${comparison.sourceIssue.title}"`)
-            // Add a link to the original source issue in the body
+            core.info(`Creating issue: "${comparison.sourceIssue.title}"`)
             const sourceLink = await prepareSourceLink(
               source,
               comparison.sourceIssue,
             )
-            const issueToCreate = {
+            const issueToCreate: Issue = {
               ...comparison.sourceIssue,
-              body: `${comparison.sourceIssue.body || ''}\n\n${sourceLink}`,
+              body: buildSyncedIssueBody(
+                comparison.sourceIssue.body,
+                sourceLink,
+              ),
             }
-            await createIssue(target, {
+            const createdTargetNumber = await createIssue(target, {
               sourceIssue: issueToCreate,
               action: 'create',
             })
 
-            // Sync comments if enabled
             if (
+              commentSyncOptions.enabled &&
+              createdTargetNumber !== undefined &&
               comparison.sourceIssue.comments &&
               comparison.sourceIssue.comments.length > 0
             ) {
@@ -133,29 +189,32 @@ export async function syncIssues(
                 source,
                 target,
                 comparison.sourceIssue,
-                issueToCreate,
+                createdTargetNumber,
               )
             }
             break
           }
-          case 'update':
-            core.info(`🔄 Updating: "${comparison.sourceIssue.title}"`)
-            // Add source link to updated issues as well
+          case 'update': {
+            core.info(`Updating issue: "${comparison.sourceIssue.title}"`)
             const sourceLink = await prepareSourceLink(
               source,
               comparison.sourceIssue,
             )
-            const issueToUpdate = {
+            const issueToUpdate: Issue = {
               ...comparison.sourceIssue,
-              body: `${comparison.sourceIssue.body || ''}\n\n${sourceLink}`,
+              body: buildSyncedIssueBody(
+                comparison.sourceIssue.body,
+                sourceLink,
+              ),
             }
             await updateIssue(target, {
               ...comparison,
               sourceIssue: issueToUpdate,
             })
 
-            // Sync comments if enabled
             if (
+              commentSyncOptions.enabled &&
+              comparison.targetIssue?.number !== undefined &&
               comparison.sourceIssue.comments &&
               comparison.sourceIssue.comments.length > 0
             ) {
@@ -163,15 +222,30 @@ export async function syncIssues(
                 source,
                 target,
                 comparison.sourceIssue,
-                issueToUpdate,
+                comparison.targetIssue.number,
               )
             }
             break
-          case 'skip':
+          }
+          case 'skip': {
             core.debug(
-              `⏭️ Skipping "${comparison.sourceIssue.title}" - already in sync`,
+              `Skipping issue "${comparison.sourceIssue.title}" - body/metadata already in sync`,
             )
+            if (
+              commentSyncOptions.enabled &&
+              comparison.targetIssue?.number !== undefined &&
+              comparison.sourceIssue.comments &&
+              comparison.sourceIssue.comments.length > 0
+            ) {
+              await syncIssueComments(
+                source,
+                target,
+                comparison.sourceIssue,
+                comparison.targetIssue.number,
+              )
+            }
             break
+          }
         }
       } catch (error) {
         core.warning(
@@ -183,8 +257,7 @@ export async function syncIssues(
     }
 
     core.endGroup()
-
-    core.info('✓ Issue synchronization completed')
+    core.info('Issue synchronization completed')
   } catch (error) {
     core.error(
       `Issue synchronization failed: ${
@@ -198,11 +271,12 @@ export async function syncIssues(
 async function createIssue(
   target: GitHubClient | GitLabClient,
   comparison: IssueComparison,
-): Promise<void> {
-  // Pass the full issue object including the state
-  await target.createIssue({
+): Promise<number | undefined> {
+  return target.createIssue({
     ...comparison.sourceIssue,
-    state: comparison.sourceIssue.state, // Explicitly include state
+    ...(comparison.sourceIssue.state !== undefined && {
+      state: comparison.sourceIssue.state,
+    }),
   })
 }
 
@@ -212,18 +286,8 @@ async function updateIssue(
 ): Promise<void> {
   if (!comparison.targetIssue?.number) return
 
-  core.debug('Update payload:')
   core.debug(
-    JSON.stringify(
-      {
-        title: comparison.sourceIssue.title,
-        body: comparison.sourceIssue.body,
-        state: comparison.sourceIssue.state,
-        labels: comparison.sourceIssue.labels,
-      },
-      null,
-      2,
-    ),
+    `Updating target issue #${comparison.targetIssue.number}: ${comparison.sourceIssue.title}`,
   )
 
   await target.updateIssue(
@@ -233,19 +297,20 @@ async function updateIssue(
 }
 
 /**
- * Synchronize comments between source and target issues
+ * Synchronize comments from source issue onto target issue
  */
-async function syncIssueComments(
+export async function syncIssueComments(
   source: GitHubClient | GitLabClient,
   target: GitHubClient | GitLabClient,
   sourceIssue: Issue,
-  targetIssue: Issue,
+  targetIssueNumber: number,
 ): Promise<void> {
-  if (!sourceIssue.comments || !targetIssue.number) {
+  if (!sourceIssue.comments || sourceIssue.comments.length === 0) {
     return
   }
 
-  const sourcePlatform = source instanceof GitHubClient ? 'github' : 'gitlab'
+  const sourcePlatform: SyncPlatform =
+    source instanceof GitHubClient ? 'github' : 'gitlab'
   const commentSyncOptions = getCommentSyncOptions(
     source.config,
     'issues',
@@ -256,54 +321,59 @@ async function syncIssueComments(
     return
   }
 
+  // Filter out comments that were already synced from another platform (prevents echo loops)
+  const nativeComments = sourceIssue.comments.filter(
+    comment => !CommentFormatter.isCommentSynced(comment.body),
+  )
+
+  if (nativeComments.length === 0) {
+    return
+  }
+
   core.info(
-    `💬 Syncing ${sourceIssue.comments.length} comments for issue "${sourceIssue.title}"`,
+    `Syncing ${nativeComments.length} comments for issue "${sourceIssue.title}" -> target #${targetIssueNumber}`,
   )
 
   try {
-    // Fetch existing comments on target issue to avoid duplicates
     const existingComments = await getExistingTargetComments(
       target,
-      targetIssue.number,
+      targetIssueNumber,
     )
 
-    for (const sourceComment of sourceIssue.comments) {
-      // Skip if comment is already synced
+    for (const sourceComment of nativeComments) {
+      const formattedComment = CommentFormatter.formatSyncedComment(
+        sourceComment,
+        source,
+        sourceIssue.number ?? targetIssueNumber,
+        commentSyncOptions,
+      )
+
       const existingComment = findExistingComment(
         sourceComment,
         existingComments,
       )
 
       if (existingComment) {
-        // Check if update is needed
         if (
           commentSyncOptions.handleUpdates &&
-          CommentFormatter.needsCommentUpdate(sourceComment, existingComment)
+          existingComment.id !== undefined &&
+          CommentFormatter.needsCommentUpdate(formattedComment, existingComment)
         ) {
-          const formattedComment = CommentFormatter.formatSyncedComment(
-            sourceComment,
-            source,
-            sourceIssue.number!,
-            commentSyncOptions,
-          )
           await updateTargetComment(
             target,
-            targetIssue.number,
-            existingComment.id!,
+            targetIssueNumber,
+            existingComment.id,
             formattedComment,
           )
-          core.info(`🔄 Updated comment by @${sourceComment.author}`)
+          core.debug(
+            `Updated comment #${existingComment.id} on target issue #${targetIssueNumber}`,
+          )
         }
       } else {
-        // Create new comment
-        const formattedComment = CommentFormatter.formatSyncedComment(
-          sourceComment,
-          source,
-          sourceIssue.number!,
-          commentSyncOptions,
+        await createTargetComment(target, targetIssueNumber, formattedComment)
+        core.debug(
+          `Created comment by @${sourceComment.author} on target issue #${targetIssueNumber}`,
         )
-        await createTargetComment(target, targetIssue.number, formattedComment)
-        core.info(`💬 Created comment by @${sourceComment.author}`)
       }
     }
   } catch (error) {
@@ -315,38 +385,26 @@ async function syncIssueComments(
   }
 }
 
-/**
- * Get existing comments on target issue
- */
 async function getExistingTargetComments(
   target: GitHubClient | GitLabClient,
   issueNumber: number,
 ): Promise<Comment[]> {
   if (target instanceof GitHubClient) {
-    return await target.issue.fetchIssueComments(issueNumber)
+    return target.issue.fetchIssueComments(issueNumber)
   } else {
-    // For GitLab, we need to get the project ID through the helper
-    // Since getProjectId is private, we'll use a workaround
-    try {
-      // Try to fetch comments directly through the issues helper
-      const projectId = await (target as unknown).getProjectId()
-      return await target.issues.fetchIssueComments(issueNumber, projectId)
-    } catch (error) {
-      core.warning(`Failed to fetch existing comments: ${error}`)
-      return []
-    }
+    return target.issues.fetchIssueComments(issueNumber)
   }
 }
 
-/**
- * Find existing comment that matches the source comment
- */
 function findExistingComment(
   sourceComment: Comment,
   existingComments: Comment[],
 ): Comment | undefined {
+  if (sourceComment.id === undefined) {
+    return undefined
+  }
+
   return existingComments.find(comment => {
-    // Check if this is a synced comment from the same source
     if (!CommentFormatter.isCommentSynced(comment.body)) {
       return false
     }
@@ -358,9 +416,6 @@ function findExistingComment(
   })
 }
 
-/**
- * Create a comment on target issue
- */
 async function createTargetComment(
   target: GitHubClient | GitLabClient,
   issueNumber: number,
@@ -373,9 +428,6 @@ async function createTargetComment(
   }
 }
 
-/**
- * Update a comment on target issue
- */
 async function updateTargetComment(
   target: GitHubClient | GitLabClient,
   issueNumber: number,
@@ -383,7 +435,7 @@ async function updateTargetComment(
   body: string,
 ): Promise<void> {
   if (target instanceof GitHubClient) {
-    await target.issue.updateIssueComment(commentId, body)
+    await target.issue.updateIssueComment(issueNumber, commentId, body)
   } else {
     await target.issues.updateIssueComment(issueNumber, commentId, body)
   }
@@ -395,14 +447,13 @@ function logSyncPlan(comparisons: IssueComparison[]): void {
   const totalActions = create + update
 
   if (totalActions === 0) {
-    core.info('✅ All issues are already in sync')
+    core.info('All issues are already in sync')
     return
   }
 
-  // Only log what we're actually doing
   const actions: string[] = []
   if (create > 0) actions.push(`Create ${create} issues`)
   if (update > 0) actions.push(`Update ${update} issues`)
 
-  core.info(`📊 Issue Sync Plan: ${actions.join(', ')}`)
+  core.info(`Issue Sync Plan: ${actions.join(', ')}`)
 }

@@ -2,6 +2,7 @@
 import { Comment, Config } from '../../types'
 import { GitHubClient } from '../structures/GitHub'
 import { GitLabClient } from '../structures/GitLab'
+import { formatSyncMeta, parseSyncMeta, SyncPlatform } from './syncMetadata'
 
 export interface CommentSyncOptions {
   enabled: boolean
@@ -18,48 +19,47 @@ export interface CommentSyncOptions {
 
 export class CommentFormatter {
   /**
-   * Format a comment with proper attribution for synchronization
+   * Format a comment with proper attribution and hidden sync metadata
    */
   static formatSyncedComment(
     comment: Comment,
     sourceClient: GitHubClient | GitLabClient,
-    issueNumber: number,
+    _issueNumber: number,
     options: CommentSyncOptions,
   ): string {
-    const repoInfo = sourceClient.getRepoInfo()
-    const platform = sourceClient instanceof GitHubClient ? 'GitHub' : 'GitLab'
+    const isGitHub = sourceClient instanceof GitHubClient
+    const platformLabel = isGitHub ? 'GitHub' : 'GitLab'
+    const platformKey: SyncPlatform = isGitHub ? 'github' : 'gitlab'
 
     let formattedComment = ''
 
-    // Add attribution header based on format
     switch (options.attribution.format) {
       case 'quoted':
         formattedComment = this.formatQuotedComment(
           comment,
-          repoInfo,
-          platform,
-          issueNumber,
+          platformLabel,
           options,
         )
         break
       case 'inline':
         formattedComment = this.formatInlineComment(
           comment,
-          repoInfo,
-          platform,
-          issueNumber,
+          platformLabel,
           options,
         )
         break
       case 'minimal':
-        formattedComment = this.formatMinimalComment(
-          comment,
-          repoInfo,
-          platform,
-          issueNumber,
-          options,
-        )
+        formattedComment = this.formatMinimalComment(comment, options)
         break
+    }
+
+    if (comment.id !== undefined) {
+      const marker = formatSyncMeta({
+        platform: platformKey,
+        type: 'comment',
+        id: comment.id,
+      })
+      return `${formattedComment}\n${marker}`
     }
 
     return formattedComment
@@ -70,12 +70,10 @@ export class CommentFormatter {
    */
   private static formatQuotedComment(
     comment: Comment,
-    repoInfo: unknown,
     platform: string,
-    issueNumber: number,
     options: CommentSyncOptions,
   ): string {
-    let header = `**💬 Comment by @${comment.author || 'unknown'} on ${platform}**`
+    let header = `**Comment by @${comment.author || 'unknown'} on ${platform}**`
 
     if (options.attribution.includeSourceLink && comment.sourceUrl) {
       header += ` ([original](${comment.sourceUrl}))`
@@ -105,15 +103,13 @@ export class CommentFormatter {
    */
   private static formatInlineComment(
     comment: Comment,
-    repoInfo: unknown,
     platform: string,
-    issueNumber: number,
     options: CommentSyncOptions,
   ): string {
     let prefix = `**@${comment.author || 'unknown'}** (${platform}): `
 
     if (options.attribution.includeSourceLink && comment.sourceUrl) {
-      prefix += `[🔗](${comment.sourceUrl}) `
+      prefix += `([original](${comment.sourceUrl})) `
     }
 
     let body = comment.body
@@ -129,9 +125,6 @@ export class CommentFormatter {
    */
   private static formatMinimalComment(
     comment: Comment,
-    repoInfo: unknown,
-    platform: string,
-    issueNumber: number,
     options: CommentSyncOptions,
   ): string {
     let body = comment.body
@@ -148,20 +141,9 @@ export class CommentFormatter {
   }
 
   /**
-   * Preserve markdown formatting in comments
+   * Preserve markdown formatting in comments while escaping mentions and refs
    */
   private static preserveMarkdownFormatting(body: string): string {
-    // Handle code blocks
-    body = body.replace(/```(\w+)?\n([\s\S]*?)```/g, (match, lang, code) => {
-      return `\`\`\`${lang || ''}\n${code}\`\`\``
-    })
-
-    // Handle inline code
-    body = body.replace(/`([^`]+)`/g, '`$1`')
-
-    // Handle links - preserve them as-is
-    body = body.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '[$1]($2)')
-
     // Handle @mentions - convert to plain text to avoid unwanted notifications
     body = body.replace(/@(\w+)/g, '\\@$1')
 
@@ -178,25 +160,39 @@ export class CommentFormatter {
     sourceClient: GitHubClient | GitLabClient,
     issueNumber: number,
     commentId: number,
+    entityType: 'issue' | 'pr' = 'issue',
   ): Promise<string> {
     const repoInfo = await sourceClient.getRepoInfo()
 
     if (sourceClient instanceof GitHubClient) {
-      return `${repoInfo.url}/issues/${issueNumber}#issuecomment-${commentId}`
+      const path = entityType === 'pr' ? 'pull' : 'issues'
+      return `${repoInfo.url}/${path}/${issueNumber}#issuecomment-${commentId}`
     } else {
-      // GitLab
-      return `${repoInfo.url}/-/issues/${issueNumber}#note_${commentId}`
+      const path = entityType === 'pr' ? '-/merge_requests' : '-/issues'
+      return `${repoInfo.url}/${path}/${issueNumber}#note_${commentId}`
     }
   }
 
   /**
-   * Check if a comment is already synced (to avoid duplicates)
+   * Check if a comment was created by gitsync (prevents echo loops and duplicates)
    */
   static isCommentSynced(commentBody: string): boolean {
+    if (!commentBody) return false
+
+    const meta = parseSyncMeta(commentBody)
+    if (meta?.type === 'comment') {
+      return true
+    }
+
+    // Anchored legacy markers for comments created by earlier gitsync versions
     return (
-      commentBody.includes('💬 Comment by @') ||
-      commentBody.includes('Synced from GitHub') ||
-      commentBody.includes('Synced from GitLab')
+      /^\*\*(?:💬 )?Comment by @[^*\n]+ on (?:GitHub|GitLab)\*\*/.test(
+        commentBody,
+      ) ||
+      /\*Synced from (?:GitHub|GitLab) on \d{4}-\d{2}-\d{2}\*/.test(
+        commentBody,
+      ) ||
+      /^\*\*@[^*\n]+\*\* \((?:GitHub|GitLab)\): /.test(commentBody)
     )
   }
 
@@ -204,68 +200,46 @@ export class CommentFormatter {
    * Extract original comment ID from synced comment
    */
   static extractOriginalCommentId(commentBody: string): number | null {
+    if (!commentBody) return null
+
+    const meta = parseSyncMeta(commentBody)
+    if (meta?.type === 'comment') {
+      return meta.id
+    }
+
+    // Legacy fallback when synced comments only carried a source URL
     const match = commentBody.match(/issuecomment-(\d+)|note_(\d+)/)
     if (match) {
-      return parseInt(match[1] || match[2])
+      return Number.parseInt(match[1] || match[2]!, 10)
     }
     return null
   }
 
   /**
-   * Compare comments to determine if update is needed
+   * Compare newly formatted source comment against existing target comment body.
+   * Uses deterministic body comparison instead of cross-platform timestamps.
    */
   static needsCommentUpdate(
-    sourceComment: Comment,
+    formattedSourceBody: string,
     targetComment: Comment,
   ): boolean {
-    // Extract the original body from the synced comment
-    const targetBody = this.extractOriginalBody(targetComment.body)
-    return (
-      sourceComment.body !== targetBody ||
-      sourceComment.updatedAt !== targetComment.updatedAt
-    )
-  }
-
-  /**
-   * Extract original comment body from synced comment
-   */
-  private static extractOriginalBody(syncedBody: string): string {
-    // For quoted format, extract content between > markers
-    if (syncedBody.includes('> ')) {
-      const lines = syncedBody.split('\n')
-      const quotedLines = lines.filter(line => line.startsWith('> '))
-      return quotedLines.map(line => line.substring(2)).join('\n')
-    }
-
-    // For inline format, extract content after the prefix
-    const inlineMatch = syncedBody.match(/\*\*@\w+\*\* \([^)]+\): (.+)/)
-    if (inlineMatch) {
-      return inlineMatch[1]
-    }
-
-    // For minimal format, extract content before the suffix
-    const minimalMatch = syncedBody.match(/(.+) — @\w+$/)
-    if (minimalMatch) {
-      return minimalMatch[1]
-    }
-
-    return syncedBody
+    return formattedSourceBody.trim() !== (targetComment.body || '').trim()
   }
 }
 
 /**
- * Helper to get comment sync options from config
+ * Helper to get comment sync options from config for a specific platform
  */
 export function getCommentSyncOptions(
   config: Config,
   type: 'issues' | 'pullRequests',
-  platform?: 'github' | 'gitlab',
+  platform?: SyncPlatform,
 ): CommentSyncOptions {
   const platformSync =
-    platform === 'github'
-      ? config.github.sync
-      : platform === 'gitlab'
-        ? config.gitlab.sync
+    platform === 'gitlab'
+      ? config.gitlab.sync
+      : platform === 'github'
+        ? config.github.sync
         : config.github.sync || config.gitlab.sync
   const syncConfig =
     type === 'issues' ? platformSync?.issues : platformSync?.pullRequests

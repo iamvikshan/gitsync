@@ -1,37 +1,114 @@
 import * as core from '@actions/core'
 import { GitHubClient } from '../structures/GitHub'
 import { GitLabClient } from '../structures/GitLab'
-
-import { PullRequest } from '../../types'
+import { Comment, PullRequest } from '../../types'
 import { getCommentSyncOptions, CommentFormatter } from '../utils/commentUtils'
+import { LabelHelper } from '../utils/labelsUtils'
+import {
+  formatSyncMeta,
+  parseSyncMeta,
+  stripSyncFooter,
+  SyncPlatform,
+} from '../utils/syncMetadata'
 
-function logSyncPlan(sourcePRs: PullRequest[], targetPRs: PullRequest[]): void {
+function findMatchingTargetPR(
+  sourcePR: PullRequest,
+  targetPRs: PullRequest[],
+  sourcePlatform: SyncPlatform,
+  targetPlatform: SyncPlatform,
+): PullRequest | undefined {
+  if (sourcePR.number !== undefined) {
+    const byMeta = targetPRs.find(pr => {
+      const meta = parseSyncMeta(pr.description)
+      return (
+        meta?.type === 'pr' &&
+        meta.platform === sourcePlatform &&
+        meta.id === sourcePR.number
+      )
+    })
+    if (byMeta) return byMeta
+  }
+
+  const sourceMeta = parseSyncMeta(sourcePR.description)
+  if (sourceMeta?.type === 'pr' && sourceMeta.platform === targetPlatform) {
+    const bySourceMeta = targetPRs.find(pr => pr.number === sourceMeta.id)
+    if (bySourceMeta) return bySourceMeta
+  }
+
+  return targetPRs.find(pr => pr.title === sourcePR.title)
+}
+
+function buildSyncedPRDescription(
+  sourcePR: PullRequest,
+  sourcePlatform: SyncPlatform,
+): string {
+  const cleanDescription = stripSyncFooter(sourcePR.description)
+  if (sourcePR.number === undefined) {
+    return cleanDescription
+  }
+  const marker = formatSyncMeta({
+    platform: sourcePlatform,
+    type: 'pr',
+    id: sourcePR.number,
+  })
+  return cleanDescription
+    ? `${cleanDescription}
+
+${marker}`
+    : marker
+}
+
+function logSyncPlan(
+  sourcePRs: PullRequest[],
+  targetPRs: PullRequest[],
+  sourcePlatform: SyncPlatform,
+  targetPlatform: SyncPlatform,
+): void {
   const toCreate = sourcePRs.filter(
-    sourcePR => !targetPRs.find(pr => pr.title === sourcePR.title),
+    sourcePR =>
+      !findMatchingTargetPR(
+        sourcePR,
+        targetPRs,
+        sourcePlatform,
+        targetPlatform,
+      ),
   ).length
   const toUpdate = sourcePRs.filter(sourcePR => {
-    const targetPR = targetPRs.find(pr => pr.title === sourcePR.title)
+    const targetPR = findMatchingTargetPR(
+      sourcePR,
+      targetPRs,
+      sourcePlatform,
+      targetPlatform,
+    )
     return targetPR && needsUpdate(sourcePR, targetPR)
   }).length
   const toClose = sourcePRs.filter(sourcePR => {
-    const targetPR = targetPRs.find(pr => pr.title === sourcePR.title)
-    return targetPR && sourcePR.state === 'closed' && targetPR.state === 'open'
+    const targetPR = findMatchingTargetPR(
+      sourcePR,
+      targetPRs,
+      sourcePlatform,
+      targetPlatform,
+    )
+    return (
+      targetPR &&
+      (sourcePR.state === 'closed' || sourcePR.state === 'merged') &&
+      targetPR.state === 'open'
+    )
   }).length
 
   const totalActions = toCreate + toUpdate + toClose
 
   if (totalActions === 0) {
-    core.info('✅ All pull requests are already in sync')
+    core.info('All pull requests are already in sync')
     return
   }
 
-  // Only log what we're actually doing
   const actions: string[] = []
   if (toCreate > 0) actions.push(`Create ${toCreate} PRs`)
   if (toUpdate > 0) actions.push(`Update ${toUpdate} PRs`)
   if (toClose > 0) actions.push(`Close ${toClose} PRs`)
 
-  core.info(`📊 Pull Request Sync Plan: ${actions.join(', ')}`)
+  core.info(`Pull Request Sync Plan: ${actions.join(', ')}`)
 }
 
 export async function syncPullRequests(
@@ -40,139 +117,172 @@ export async function syncPullRequests(
 ) {
   try {
     const sourcePRs = await source.syncPullRequests()
-
     const targetPRs = await target.syncPullRequests({ includeComments: false })
 
-    logSyncPlan(sourcePRs, targetPRs)
+    const sourcePlatform: SyncPlatform =
+      source instanceof GitHubClient ? 'github' : 'gitlab'
+    const targetPlatform: SyncPlatform =
+      sourcePlatform === 'github' ? 'gitlab' : 'github'
 
-    // Check if there are any actions to perform
-    const hasActions = sourcePRs.some(sourcePR => {
-      const targetPR = targetPRs.find(pr => pr.title === sourcePR.title)
+    logSyncPlan(sourcePRs, targetPRs, sourcePlatform, targetPlatform)
+
+    const commentSyncOptions = getCommentSyncOptions(
+      source.config,
+      'pullRequests',
+      sourcePlatform,
+    )
+
+    const hasEntityActions = sourcePRs.some(sourcePR => {
+      const targetPR = findMatchingTargetPR(
+        sourcePR,
+        targetPRs,
+        sourcePlatform,
+        targetPlatform,
+      )
       return (
         !targetPR ||
         needsUpdate(sourcePR, targetPR) ||
-        (sourcePR.state === 'closed' && targetPR.state === 'open')
+        ((sourcePR.state === 'closed' || sourcePR.state === 'merged') &&
+          targetPR.state === 'open')
       )
     })
 
-    if (!hasActions) {
+    if (!hasEntityActions && !commentSyncOptions.enabled) {
       return sourcePRs
     }
 
-    // Group detailed operations under collapsible section
-    core.startGroup('🔄 Pull Request Operations')
+    core.startGroup('Pull Request Operations')
 
-    // Process each source PR
     for (const sourcePR of sourcePRs) {
-      const targetPR = targetPRs.find(pr => pr.title === sourcePR.title)
+      try {
+        const targetPR = findMatchingTargetPR(
+          sourcePR,
+          targetPRs,
+          sourcePlatform,
+          targetPlatform,
+        )
 
-      if (!targetPR) {
-        core.info(`🆕 Creating: ${sourcePR.title} (${sourcePR.state})`)
+        if (!targetPR) {
+          core.info(`Creating PR: ${sourcePR.title} (${sourcePR.state})`)
+          const prToCreate: PullRequest = {
+            ...sourcePR,
+            description: buildSyncedPRDescription(sourcePR, sourcePlatform),
+            comments: [],
+          }
+          const createdTargetNumber = await target.createPullRequest(prToCreate)
 
-        // Format comments with proper attribution before creating PR
-        const prToCreate = await formatPRComments(source, sourcePR)
-        await target.createPullRequest(prToCreate)
-      } else {
-        // Handle merged source PRs - just close the target PR if it's still open
-        if (sourcePR.state === 'merged' && targetPR.state === 'open') {
-          core.info(
-            `🔀 Closing target PR (source was merged): ${sourcePR.title} (open → closed)`,
-          )
-          await target.closePullRequest(targetPR.number!)
+          if (
+            commentSyncOptions.enabled &&
+            createdTargetNumber !== undefined &&
+            sourcePR.comments &&
+            sourcePR.comments.length > 0
+          ) {
+            await syncPRComments(source, target, sourcePR, createdTargetNumber)
+          }
+        } else {
+          if (targetPR.state === 'merged') {
+            core.debug(
+              `Skipping PR update for merged target PR #${targetPR.number}: ${sourcePR.title}`,
+            )
+          } else if (sourcePR.state === 'merged' && targetPR.state === 'open') {
+            core.info(
+              `Closing target PR (source was merged): ${sourcePR.title} (open -> closed)`,
+            )
+            await target.closePullRequest(targetPR.number!)
+          } else if (sourcePR.state === 'closed' && targetPR.state === 'open') {
+            core.info(`Closing PR: ${sourcePR.title} (open -> closed)`)
+            await target.closePullRequest(targetPR.number!)
+          } else if (needsUpdate(sourcePR, targetPR)) {
+            const reason = getUpdateReason(sourcePR, targetPR)
+            core.info(`Updating PR: ${sourcePR.title} - ${reason}`)
+            const prToUpdate: PullRequest = {
+              ...sourcePR,
+              description: buildSyncedPRDescription(sourcePR, sourcePlatform),
+            }
+            await target.updatePullRequest(targetPR.number!, prToUpdate)
+          } else {
+            core.debug(`Skipping PR: ${sourcePR.title} - already in sync`)
+          }
+
+          if (
+            commentSyncOptions.enabled &&
+            targetPR.number !== undefined &&
+            sourcePR.comments &&
+            sourcePR.comments.length > 0
+          ) {
+            await syncPRComments(source, target, sourcePR, targetPR.number)
+          }
         }
-        // Handle closed source PRs - close target if it's still open
-        else if (sourcePR.state === 'closed' && targetPR.state === 'open') {
-          core.info(`🔒 Closing: ${sourcePR.title} (open → closed)`)
-          await target.closePullRequest(targetPR.number!)
-        }
-        // Handle regular updates (title, description, labels, valid state changes)
-        else if (needsUpdate(sourcePR, targetPR)) {
-          const reason = getUpdateReason(sourcePR, targetPR)
-          core.info(`🔄 Updating: ${sourcePR.title} - ${reason}`)
-          await target.updatePullRequest(targetPR.number!, sourcePR)
-        }
-        // Skip if no changes needed
-        else {
-          core.debug(`⏭️ Skipping: ${sourcePR.title} - already in sync`)
-        }
+      } catch (prError) {
+        core.warning(
+          `Failed to process PR "${sourcePR.title}": ${
+            prError instanceof Error ? prError.message : String(prError)
+          }`,
+        )
       }
     }
 
     core.endGroup()
-
     return sourcePRs
   } catch (error) {
     core.error(
       `Failed to sync pull requests: ${error instanceof Error ? error.message : String(error)}`,
     )
-    return []
+    throw error
   }
 }
 
 function needsUpdate(sourcePR: PullRequest, targetPR: PullRequest): boolean {
-  // Never update merged PRs - they are immutable
   if (targetPR.state === 'merged') {
     return false
   }
+  const titleChanged = sourcePR.title !== targetPR.title
+  const descriptionChanged =
+    stripSyncFooter(sourcePR.description) !==
+    stripSyncFooter(targetPR.description)
+  const labelsChanged = !LabelHelper.areLabelsEqual(
+    sourcePR.labels,
+    targetPR.labels,
+  )
 
-  // Check basic fields that can always be updated (title, description, labels)
-  const basicFieldsChanged =
-    sourcePR.title !== targetPR.title ||
-    sourcePR.description !== targetPR.description ||
-    !arraysEqual(sourcePR.labels, targetPR.labels)
+  const stateChanged =
+    sourcePR.state !== targetPR.state &&
+    Boolean(sourcePR.state) &&
+    Boolean(targetPR.state) &&
+    isValidStateTransition(sourcePR.state!, targetPR.state!)
 
-  // Check for valid state changes
-  const stateChanged = sourcePR.state !== targetPR.state
-  const validStateChange =
-    stateChanged &&
-    sourcePR.state &&
-    targetPR.state &&
-    isValidStateTransition(sourcePR.state, targetPR.state)
-
-  return basicFieldsChanged || validStateChange || false
+  return titleChanged || descriptionChanged || labelsChanged || stateChanged
 }
 
-/**
- * Determines if a state transition is valid and should trigger an update
- */
 function isValidStateTransition(
-  sourceState: string,
-  targetState: string,
+  sourceState: 'open' | 'closed' | 'merged',
+  targetState: 'open' | 'closed' | 'merged',
 ): boolean {
-  // No change needed if states are the same
-  if (sourceState === targetState) {
-    return false
-  }
-
-  // Valid transitions:
   switch (targetState) {
     case 'open':
-      // Can close an open PR or reopen a closed (non-merged) PR
       return sourceState === 'closed'
     case 'closed':
-      // Can reopen a closed PR (but this should be rare)
       return sourceState === 'open'
     case 'merged':
-      // Merged PRs cannot be changed
       return false
     default:
       return false
   }
 }
 
-/**
- * Gets a reason for why a PR needs to be updated
- */
 function getUpdateReason(sourcePR: PullRequest, targetPR: PullRequest): string {
   const reasons: string[] = []
 
   if (sourcePR.title !== targetPR.title) {
     reasons.push('title changed')
   }
-  if (sourcePR.description !== targetPR.description) {
+  if (
+    stripSyncFooter(sourcePR.description) !==
+    stripSyncFooter(targetPR.description)
+  ) {
     reasons.push('description changed')
   }
-  if (!arraysEqual(sourcePR.labels, targetPR.labels)) {
+  if (!LabelHelper.areLabelsEqual(sourcePR.labels, targetPR.labels)) {
     reasons.push('labels changed')
   }
   if (
@@ -181,24 +291,27 @@ function getUpdateReason(sourcePR: PullRequest, targetPR: PullRequest): string {
     targetPR.state &&
     isValidStateTransition(sourcePR.state, targetPR.state)
   ) {
-    reasons.push(`state: ${targetPR.state} → ${sourcePR.state}`)
+    reasons.push(`state: ${targetPR.state} -> ${sourcePR.state}`)
   }
 
   return reasons.length > 0 ? reasons.join(', ') : 'unknown changes'
 }
 
-function arraysEqual(a: string[], b: string[]): boolean {
-  return JSON.stringify(a.toSorted()) === JSON.stringify(b.toSorted())
-}
-
 /**
- * Format PR comments with proper attribution
+ * Synchronize comments from source PR onto target PR
  */
-async function formatPRComments(
+export async function syncPRComments(
   source: GitHubClient | GitLabClient,
+  target: GitHubClient | GitLabClient,
   sourcePR: PullRequest,
-): Promise<PullRequest> {
-  const sourcePlatform = source instanceof GitHubClient ? 'github' : 'gitlab'
+  targetPRNumber: number,
+): Promise<void> {
+  if (!sourcePR.comments || sourcePR.comments.length === 0) {
+    return
+  }
+
+  const sourcePlatform: SyncPlatform =
+    source instanceof GitHubClient ? 'github' : 'gitlab'
   const commentSyncOptions = getCommentSyncOptions(
     source.config,
     'pullRequests',
@@ -206,32 +319,128 @@ async function formatPRComments(
   )
 
   if (!commentSyncOptions.enabled) {
-    return {
-      ...sourcePR,
-      comments: [],
-    }
+    return
   }
 
-  if (!sourcePR.comments || sourcePR.comments.length === 0) {
-    return sourcePR
+  const nativeComments = sourcePR.comments.filter(
+    comment => !CommentFormatter.isCommentSynced(comment.body),
+  )
+
+  if (nativeComments.length === 0) {
+    return
   }
 
-  const formattedComments = sourcePR.comments.map(comment => {
-    const formattedBody = CommentFormatter.formatSyncedComment(
-      comment,
-      source,
-      sourcePR.number!,
-      commentSyncOptions,
+  core.info(
+    `Syncing ${nativeComments.length} comments for PR "${sourcePR.title}" -> target #${targetPRNumber}`,
+  )
+
+  try {
+    const existingComments = await getExistingTargetPRComments(
+      target,
+      targetPRNumber,
     )
 
-    return {
-      ...comment,
-      body: formattedBody,
-    }
-  })
+    for (const sourceComment of nativeComments) {
+      const formattedComment = CommentFormatter.formatSyncedComment(
+        sourceComment,
+        source,
+        sourcePR.number ?? targetPRNumber,
+        commentSyncOptions,
+      )
 
-  return {
-    ...sourcePR,
-    comments: formattedComments,
+      const existingComment = findExistingPRComment(
+        sourceComment,
+        existingComments,
+      )
+
+      if (existingComment) {
+        if (
+          commentSyncOptions.handleUpdates &&
+          existingComment.id !== undefined &&
+          CommentFormatter.needsCommentUpdate(formattedComment, existingComment)
+        ) {
+          await updateTargetPRComment(
+            target,
+            targetPRNumber,
+            existingComment.id,
+            formattedComment,
+          )
+          core.debug(
+            `Updated comment #${existingComment.id} on target PR #${targetPRNumber}`,
+          )
+        }
+      } else {
+        await createTargetPRComment(target, targetPRNumber, formattedComment)
+        core.debug(
+          `Created comment by @${sourceComment.author} on target PR #${targetPRNumber}`,
+        )
+      }
+    }
+  } catch (error) {
+    core.warning(
+      `Failed to sync comments for PR "${sourcePR.title}": ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    )
+  }
+}
+
+async function getExistingTargetPRComments(
+  target: GitHubClient | GitLabClient,
+  prNumber: number,
+): Promise<Comment[]> {
+  if (target instanceof GitHubClient) {
+    return target.pullRequest.fetchPullRequestComments(prNumber)
+  } else {
+    return target.mergeRequest.fetchPullRequestComments(prNumber)
+  }
+}
+
+function findExistingPRComment(
+  sourceComment: Comment,
+  existingComments: Comment[],
+): Comment | undefined {
+  if (sourceComment.id === undefined) {
+    return undefined
+  }
+
+  return existingComments.find(comment => {
+    if (!CommentFormatter.isCommentSynced(comment.body)) {
+      return false
+    }
+
+    const originalCommentId = CommentFormatter.extractOriginalCommentId(
+      comment.body,
+    )
+    return originalCommentId === sourceComment.id
+  })
+}
+
+async function createTargetPRComment(
+  target: GitHubClient | GitLabClient,
+  prNumber: number,
+  body: string,
+): Promise<void> {
+  if (target instanceof GitHubClient) {
+    await target.pullRequest.createPullRequestComment(prNumber, body)
+  } else {
+    await target.mergeRequest.createPullRequestComment(prNumber, body)
+  }
+}
+
+async function updateTargetPRComment(
+  target: GitHubClient | GitLabClient,
+  prNumber: number,
+  commentId: number,
+  body: string,
+): Promise<void> {
+  if (target instanceof GitHubClient) {
+    await target.pullRequest.updatePullRequestComment(prNumber, commentId, body)
+  } else {
+    await target.mergeRequest.updatePullRequestComment(
+      prNumber,
+      commentId,
+      body,
+    )
   }
 }
