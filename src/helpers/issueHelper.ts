@@ -2,7 +2,6 @@ import * as core from '@actions/core'
 import { IssueSchema } from '@gitbeaker/rest'
 import { Repository, Config, Issue, Comment } from '../../types'
 import { LabelHelper } from '@/src/utils/labelsUtils'
-import { getCommentSyncOptions } from '@/src/utils/commentUtils'
 import { GitHub } from '@actions/github/lib/utils'
 import { Gitlab } from '@gitbeaker/core'
 
@@ -16,7 +15,26 @@ export class IssueHelper {
     private repo: Repository,
     private config: Config,
     private getProjectId?: () => Promise<number>,
+    private getRepoUrl?: () => Promise<string>,
   ) {}
+
+  private isIssueSyncActive(): boolean {
+    const gh = this.config.github.sync?.issues
+    const gl = this.config.gitlab.sync?.issues
+    return Boolean(
+      gh?.enabled ||
+      gl?.enabled ||
+      gh?.comments?.enabled ||
+      gl?.comments?.enabled,
+    )
+  }
+
+  private isIssueCommentSyncActive(): boolean {
+    return Boolean(
+      this.config.github.sync?.issues.comments?.enabled ||
+      this.config.gitlab.sync?.issues.comments?.enabled,
+    )
+  }
 
   async syncIssues(): Promise<Issue[]> {
     if (this.platform === 'github') {
@@ -27,7 +45,7 @@ export class IssueHelper {
   }
 
   private async syncGitHubIssues(): Promise<Issue[]> {
-    if (!this.config.gitlab.sync?.issues.enabled) {
+    if (!this.isIssueSyncActive()) {
       return []
     }
 
@@ -41,24 +59,28 @@ export class IssueHelper {
         per_page: 100,
       })
 
-      const commentSyncOptions = getCommentSyncOptions(this.config, 'issues')
+      const shouldFetchComments = this.isIssueCommentSyncActive()
 
       const processedIssues: Issue[] = await Promise.all(
         issues
-          .filter((issue: unknown) => !issue.pull_request)
-          .map(async (issue: unknown): Promise<Issue> => {
+          .filter(issue => !issue.pull_request)
+          .map(async (issue): Promise<Issue> => {
             let comments: Comment[] = []
 
-            if (commentSyncOptions.enabled) {
+            if (shouldFetchComments) {
               comments = await this.fetchGitHubIssueComments(issue.number)
             }
+
+            const rawLabels = issue.labels.map(label =>
+              typeof label === 'string' ? label : (label.name ?? ''),
+            )
 
             return {
               title: issue.title,
               body: issue.body || '',
-              labels: LabelHelper.combineLabels(issue.labels, 'github'),
+              labels: LabelHelper.combineLabels(rawLabels, 'github'),
               number: issue.number,
-              state: issue.state as 'open' | 'closed',
+              state: issue.state === 'closed' ? 'closed' : 'open',
               comments,
             }
           }),
@@ -77,7 +99,7 @@ export class IssueHelper {
   }
 
   private async syncGitLabIssues(): Promise<Issue[]> {
-    if (!this.config.github.sync?.issues.enabled) {
+    if (!this.isIssueSyncActive()) {
       return []
     }
 
@@ -90,13 +112,13 @@ export class IssueHelper {
         projectId: projectId,
       })
 
-      const commentSyncOptions = getCommentSyncOptions(this.config, 'issues')
+      const shouldFetchComments = this.isIssueCommentSyncActive()
 
       const processedIssues = await Promise.all(
         issues.map(async (issue: IssueSchema) => {
           let comments: Comment[] = []
 
-          if (commentSyncOptions.enabled) {
+          if (shouldFetchComments) {
             comments = await this.fetchGitLabIssueComments(projectId, issue.iid)
           }
 
@@ -105,7 +127,9 @@ export class IssueHelper {
             body: issue.description || '',
             labels: LabelHelper.combineLabels(issue.labels, 'gitlab'),
             number: issue.iid,
-            state: issue.state === 'opened' ? 'open' : 'closed',
+            state: (issue.state === 'opened' ? 'open' : 'closed') as
+              | 'open'
+              | 'closed',
             comments,
           }
         }),
@@ -148,16 +172,14 @@ export class IssueHelper {
         per_page: 100,
       })
 
-      return comments.map(
-        (comment): Comment => ({
-          id: comment.id,
-          body: comment.body ?? '',
-          author: comment.user?.login ?? '',
-          createdAt: comment.created_at,
-          updatedAt: comment.updated_at,
-          sourceUrl: comment.html_url,
-        }),
-      )
+      return comments.map((comment): Comment => ({
+        id: comment.id,
+        body: comment.body ?? '',
+        author: comment.user?.login ?? '',
+        createdAt: comment.created_at,
+        updatedAt: comment.updated_at,
+        sourceUrl: comment.html_url,
+      }))
     } catch (error) {
       core.warning(
         `Failed to fetch comments for issue #${issueNumber}: ${error instanceof Error ? error.message : String(error)}`,
@@ -173,19 +195,36 @@ export class IssueHelper {
     try {
       const gitlab = this.client as Gitlab
       const notes = await gitlab.IssueNotes.all(projectId, issueIid)
+      let repoUrl: string | undefined
+      if (this.getRepoUrl) {
+        try {
+          repoUrl = await this.getRepoUrl()
+        } catch (urlError) {
+          core.warning(
+            `Failed to resolve GitLab repository URL for issue #${issueIid} comments: ${
+              urlError instanceof Error ? urlError.message : String(urlError)
+            }`,
+          )
+        }
+      } else if (this.config.gitlab.owner && this.config.gitlab.repo) {
+        const fallbackHost = (
+          this.config.gitlab.host || 'https://gitlab.com'
+        ).replace(/\/+$/, '')
+        repoUrl = `${fallbackHost}/${this.config.gitlab.owner}/${this.config.gitlab.repo}`
+      }
 
       return notes
-        .filter((note: unknown) => !note.system)
-        .map(
-          (note: unknown): Comment => ({
-            id: note.id,
-            body: note.body || '',
-            author: note.author?.username || '',
-            createdAt: note.created_at,
-            updatedAt: note.updated_at,
-            sourceUrl: `${this.config.gitlab.host || 'https://gitlab.com'}/${this.config.gitlab.owner}/${this.config.gitlab.repo}/-/issues/${issueIid}#note_${note.id}`,
-          }),
-        )
+        .filter(note => !note.system)
+        .map((note): Comment => ({
+          id: note.id,
+          body: note.body || '',
+          author: note.author?.username || '',
+          createdAt: String(note.created_at),
+          updatedAt: String(note.updated_at),
+          ...(repoUrl
+            ? { sourceUrl: `${repoUrl}/-/issues/${issueIid}#note_${note.id}` }
+            : {}),
+        }))
     } catch (error) {
       core.warning(
         `Failed to fetch comments for issue #${issueIid}: ${error instanceof Error ? error.message : String(error)}`,

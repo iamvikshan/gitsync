@@ -20,7 +20,7 @@ function normalizeYamlArrays(obj: unknown): unknown {
   }
 
   if (obj && typeof obj === 'object') {
-    const result: unknown = {}
+    const result: Record<string, unknown> = {}
     for (const [key, value] of Object.entries(obj)) {
       // Check if this looks like an array that was parsed as an object
       if (
@@ -80,10 +80,7 @@ export async function loadConfig(): Promise<Config> {
 
     // If config file is empty or just whitespace
     if (!configContent.trim()) {
-      core.endGroup()
-      core.setFailed(
-        `\x1b[33m⚠️ ${ErrorCodes.ECFG02}: Empty configuration file.\x1b[0m`,
-      )
+      throw new Error(`${ErrorCodes.ECFG02}: Empty configuration file.`)
     }
 
     let parsedConfig: Record<string, unknown>
@@ -108,13 +105,18 @@ export async function loadConfig(): Promise<Config> {
     }
 
     // Post-process the parsed config to handle YAML array parsing issues
-    parsedConfig = normalizeYamlArrays(parsedConfig)
+    const normalized = normalizeYamlArrays(parsedConfig)
 
     // If parsed config is null or empty
-    if (!parsedConfig || Object.keys(parsedConfig).length === 0) {
-      core.endGroup()
-      core.setFailed('\x1b[33m⚠️ Empty or invalid configuration.\x1b[0m')
+    if (
+      !normalized ||
+      typeof normalized !== 'object' ||
+      Array.isArray(normalized) ||
+      Object.keys(normalized).length === 0
+    ) {
+      throw new Error(`${ErrorCodes.ECFG02}: Empty or invalid configuration.`)
     }
+    parsedConfig = normalized as Record<string, unknown>
 
     // Process the config, converting boolean-like fields
     const reasonedConfig = processConfig(parsedConfig)
@@ -139,7 +141,7 @@ export async function loadConfig(): Promise<Config> {
       if (error instanceof ZodError) {
         // Handle Zod validation errors
         const errorMessages = error.issues
-          .map((err: unknown) => `${err.path.join('.')}: ${err.message}`)
+          .map(err => `${err.path.join('.')}: ${err.message}`)
           .join('\n')
 
         core.setFailed(

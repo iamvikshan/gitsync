@@ -63,15 +63,14 @@ export async function validateConfig(config: Config): Promise<Config> {
           }
         }
 
-        // 3. Automatically enable branches if pullRequests or issues are enabled
+        // 3. Automatically enable branches if pullRequests are enabled
         if (
-          (config.github.sync?.pullRequests.enabled ||
-            config.github.sync?.issues.enabled) &&
+          config.github.sync?.pullRequests.enabled &&
           !config.github.sync?.branches.enabled
         ) {
           logWarning(
             'ECFG01',
-            "GitHub pull requests/issues are enabled but branches are disabled. Automatically enabling branch syncing as it's required for PR/issue synchronization.",
+            "GitHub pull requests are enabled but branches are disabled. Automatically enabling branch syncing as it's required for PR synchronization.",
             { platform: 'GitHub' },
           )
           updatedConfig.github.sync.branches.enabled = true
@@ -94,7 +93,11 @@ export async function validateConfig(config: Config): Promise<Config> {
         config.github.enabled &&
         config.gitlab.sync &&
         Object.values(config.gitlab.sync).some(
-          (entity: unknown) => entity?.enabled,
+          entity =>
+            typeof entity === 'object' &&
+            entity !== null &&
+            'enabled' in entity &&
+            Boolean((entity as { enabled?: boolean }).enabled),
         )
 
       if (needsGitLabToken && !token) {
@@ -138,15 +141,14 @@ export async function validateConfig(config: Config): Promise<Config> {
           }
         }
 
-        // 3. Automatically enable branches if pullRequests or issues are enabled
+        // 3. Automatically enable branches if pullRequests are enabled
         if (
-          (config.gitlab.sync?.pullRequests?.enabled ||
-            config.gitlab.sync?.issues?.enabled) &&
+          config.gitlab.sync?.pullRequests?.enabled &&
           !config.gitlab.sync?.branches?.enabled
         ) {
           logWarning(
             'ECFG01',
-            "GitLab pull requests/issues are enabled but branches are disabled. Automatically enabling branch syncing as it's required for PR/issue synchronization.",
+            "GitLab pull requests are enabled but branches are disabled. Automatically enabling branch syncing as it's required for PR synchronization.",
             { platform: 'GitLab' },
           )
           if (updatedConfig.gitlab.sync.branches) {
