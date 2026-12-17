@@ -258,7 +258,7 @@ export class IssueHelper {
     }
   }
 
-  async createIssue(issue: Issue): Promise<void> {
+  async createIssue(issue: Issue): Promise<number | undefined> {
     if (this.platform === 'github') {
       return this.createGitHubIssue(issue)
     } else {
@@ -266,18 +266,27 @@ export class IssueHelper {
     }
   }
 
-  private async createGitHubIssue(issue: Issue): Promise<void> {
+  private async createGitHubIssue(issue: Issue): Promise<number | undefined> {
     try {
       const octokit = this.client as InstanceType<typeof GitHub>
       const normalizedLabels = LabelHelper.combineLabels(issue.labels, 'github')
 
-      await octokit.rest.issues.create({
+      const { data: created } = await octokit.rest.issues.create({
         ...this.repo,
         title: issue.title,
         body: issue.body,
         labels: normalizedLabels,
-        state: issue.state,
       })
+
+      if (issue.state === 'closed' && created.number) {
+        await octokit.rest.issues.update({
+          ...this.repo,
+          issue_number: created.number,
+          state: 'closed',
+        })
+      }
+
+      return created.number
     } catch (error) {
       throw new Error(
         `Failed to create issue "${issue.title}": ${error instanceof Error ? error.message : String(error)}`,
@@ -286,7 +295,7 @@ export class IssueHelper {
     }
   }
 
-  private async createGitLabIssue(issue: Issue): Promise<void> {
+  private async createGitLabIssue(issue: Issue): Promise<number | undefined> {
     try {
       const gitlab = this.client as Gitlab
       const projectId = await this.getProjectId!()
@@ -303,6 +312,8 @@ export class IssueHelper {
           stateEvent: 'close',
         })
       }
+
+      return createdIssue.iid
     } catch (error) {
       throw new Error(
         `Failed to create issue "${issue.title}": ${error instanceof Error ? error.message : String(error)}`,
@@ -333,7 +344,7 @@ export class IssueHelper {
         title: issue.title,
         body: issue.body,
         labels: normalizedLabels,
-        state: issue.state,
+        ...(issue.state !== undefined && { state: issue.state }),
       })
     } catch (error) {
       throw new Error(
@@ -412,23 +423,14 @@ export class IssueHelper {
   }
 
   async updateIssueComment(
-    issueNumberOrCommentId: number,
-    commentIdOrBody: number | string,
-    body?: string,
+    issueNumber: number,
+    commentId: number,
+    body: string,
   ): Promise<void> {
     if (this.platform === 'github') {
-      // GitHub only needs commentId and body
-      return this.updateGitHubIssueComment(
-        issueNumberOrCommentId,
-        commentIdOrBody as string,
-      )
+      return this.updateGitHubIssueComment(commentId, body)
     } else {
-      // GitLab needs issueNumber, commentId, and body
-      return this.updateGitLabIssueComment(
-        issueNumberOrCommentId,
-        commentIdOrBody as number,
-        body!,
-      )
+      return this.updateGitLabIssueComment(issueNumber, commentId, body)
     }
   }
 
