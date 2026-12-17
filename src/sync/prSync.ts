@@ -16,6 +16,7 @@ function findMatchingTargetPR(
   targetPRs: PullRequest[],
   sourcePlatform: SyncPlatform,
   targetPlatform: SyncPlatform,
+  allowReverseMeta = false,
 ): PullRequest | undefined {
   if (sourcePR.number !== undefined) {
     const byMeta = targetPRs.find(pr => {
@@ -30,12 +31,24 @@ function findMatchingTargetPR(
   }
 
   const sourceMeta = parseSyncMeta(sourcePR.description)
-  if (sourceMeta?.type === 'pr' && sourceMeta.platform === targetPlatform) {
-    const bySourceMeta = targetPRs.find(pr => pr.number === sourceMeta.id)
+  if (
+    allowReverseMeta &&
+    sourceMeta?.type === 'pr' &&
+    sourceMeta.platform === targetPlatform
+  ) {
+    const bySourceMeta = targetPRs.find(
+      pr =>
+        pr.number === sourceMeta.id &&
+        !parseSyncMeta(pr.description) &&
+        pr.sourceBranch === sourcePR.sourceBranch &&
+        pr.targetBranch === sourcePR.targetBranch,
+    )
     if (bySourceMeta) return bySourceMeta
   }
 
-  return targetPRs.find(pr => pr.title === sourcePR.title)
+  return targetPRs.find(
+    pr => pr.title === sourcePR.title && !parseSyncMeta(pr.description),
+  )
 }
 
 function buildSyncedPRDescription(
@@ -63,6 +76,7 @@ function logSyncPlan(
   targetPRs: PullRequest[],
   sourcePlatform: SyncPlatform,
   targetPlatform: SyncPlatform,
+  allowReverseMeta: boolean,
 ): void {
   const toCreate = sourcePRs.filter(
     sourcePR =>
@@ -71,6 +85,7 @@ function logSyncPlan(
         targetPRs,
         sourcePlatform,
         targetPlatform,
+        allowReverseMeta,
       ),
   ).length
   const toUpdate = sourcePRs.filter(sourcePR => {
@@ -79,6 +94,7 @@ function logSyncPlan(
       targetPRs,
       sourcePlatform,
       targetPlatform,
+      allowReverseMeta,
     )
     return targetPR && needsUpdate(sourcePR, targetPR)
   }).length
@@ -88,6 +104,7 @@ function logSyncPlan(
       targetPRs,
       sourcePlatform,
       targetPlatform,
+      allowReverseMeta,
     )
     return (
       targetPR &&
@@ -123,8 +140,18 @@ export async function syncPullRequests(
       source instanceof GitHubClient ? 'github' : 'gitlab'
     const targetPlatform: SyncPlatform =
       sourcePlatform === 'github' ? 'gitlab' : 'github'
+    const allowReverseMeta = Boolean(
+      source.config.github.sync?.pullRequests.enabled &&
+      source.config.gitlab.sync?.pullRequests.enabled,
+    )
 
-    logSyncPlan(sourcePRs, targetPRs, sourcePlatform, targetPlatform)
+    logSyncPlan(
+      sourcePRs,
+      targetPRs,
+      sourcePlatform,
+      targetPlatform,
+      allowReverseMeta,
+    )
 
     const commentSyncOptions = getCommentSyncOptions(
       source.config,
@@ -138,6 +165,7 @@ export async function syncPullRequests(
         targetPRs,
         sourcePlatform,
         targetPlatform,
+        allowReverseMeta,
       )
       return (
         !targetPR ||
@@ -160,6 +188,7 @@ export async function syncPullRequests(
           targetPRs,
           sourcePlatform,
           targetPlatform,
+          allowReverseMeta,
         )
 
         if (!targetPR) {
@@ -177,31 +206,55 @@ export async function syncPullRequests(
             sourcePR.comments &&
             sourcePR.comments.length > 0
           ) {
-            await syncPRComments(source, target, sourcePR, createdTargetNumber)
+            await syncPRComments(
+              source,
+              target,
+              sourcePR,
+              createdTargetNumber,
+              {
+                isNewTarget: true,
+              },
+            )
           }
         } else {
-          if (targetPR.state === 'merged') {
-            core.debug(
-              `Skipping PR update for merged target PR #${targetPR.number}: ${sourcePR.title}`,
-            )
-          } else if (sourcePR.state === 'merged' && targetPR.state === 'open') {
-            core.info(
-              `Closing target PR (source was merged): ${sourcePR.title} (open -> closed)`,
-            )
-            await target.closePullRequest(targetPR.number!)
-          } else if (sourcePR.state === 'closed' && targetPR.state === 'open') {
-            core.info(`Closing PR: ${sourcePR.title} (open -> closed)`)
-            await target.closePullRequest(targetPR.number!)
-          } else if (needsUpdate(sourcePR, targetPR)) {
-            const reason = getUpdateReason(sourcePR, targetPR)
-            core.info(`Updating PR: ${sourcePR.title} - ${reason}`)
-            const prToUpdate: PullRequest = {
-              ...sourcePR,
-              description: buildSyncedPRDescription(sourcePR, sourcePlatform),
+          try {
+            if (targetPR.state === 'merged') {
+              core.debug(
+                `Skipping PR update for merged target PR #${targetPR.number}: ${sourcePR.title}`,
+              )
+            } else if (
+              sourcePR.state === 'merged' &&
+              targetPR.state === 'open'
+            ) {
+              core.info(
+                `Closing target PR (source was merged): ${sourcePR.title} (open -> closed)`,
+              )
+              await target.closePullRequest(targetPR.number!)
+            } else if (
+              sourcePR.state === 'closed' &&
+              targetPR.state === 'open'
+            ) {
+              core.info(`Closing PR: ${sourcePR.title} (open -> closed)`)
+              await target.closePullRequest(targetPR.number!)
+            } else if (needsUpdate(sourcePR, targetPR)) {
+              const reason = getUpdateReason(sourcePR, targetPR)
+              core.info(`Updating PR: ${sourcePR.title} - ${reason}`)
+              const prToUpdate: PullRequest = {
+                ...sourcePR,
+                description: buildSyncedPRDescription(sourcePR, sourcePlatform),
+              }
+              await target.updatePullRequest(targetPR.number!, prToUpdate)
+            } else {
+              core.debug(`Skipping PR: ${sourcePR.title} - already in sync`)
             }
-            await target.updatePullRequest(targetPR.number!, prToUpdate)
-          } else {
-            core.debug(`Skipping PR: ${sourcePR.title} - already in sync`)
+          } catch (mutationError) {
+            core.warning(
+              `Failed to update target PR #${targetPR.number ?? 'unknown'} ("${sourcePR.title}"): ${
+                mutationError instanceof Error
+                  ? mutationError.message
+                  : String(mutationError)
+              }`,
+            )
           }
 
           if (
@@ -305,6 +358,7 @@ export async function syncPRComments(
   target: GitHubClient | GitLabClient,
   sourcePR: PullRequest,
   targetPRNumber: number,
+  options?: { isNewTarget?: boolean },
 ): Promise<void> {
   if (!sourcePR.comments || sourcePR.comments.length === 0) {
     return
@@ -335,10 +389,9 @@ export async function syncPRComments(
   )
 
   try {
-    const existingComments = await getExistingTargetPRComments(
-      target,
-      targetPRNumber,
-    )
+    const existingComments = options?.isNewTarget
+      ? []
+      : await getExistingTargetPRComments(target, targetPRNumber)
 
     for (const sourceComment of nativeComments) {
       const formattedComment = CommentFormatter.formatSyncedComment(
@@ -351,6 +404,7 @@ export async function syncPRComments(
       const existingComment = findExistingPRComment(
         sourceComment,
         existingComments,
+        sourcePlatform,
       )
 
       if (existingComment) {
@@ -390,15 +444,20 @@ async function getExistingTargetPRComments(
   prNumber: number,
 ): Promise<Comment[]> {
   if (target instanceof GitHubClient) {
-    return target.pullRequest.fetchPullRequestComments(prNumber)
+    return target.pullRequest.fetchPullRequestCommentsStrict(prNumber, {
+      includeSourceUrl: false,
+    })
   } else {
-    return target.mergeRequest.fetchPullRequestComments(prNumber)
+    return target.mergeRequest.fetchPullRequestCommentsStrict(prNumber, {
+      includeSourceUrl: false,
+    })
   }
 }
 
 function findExistingPRComment(
   sourceComment: Comment,
   existingComments: Comment[],
+  sourcePlatform: SyncPlatform,
 ): Comment | undefined {
   if (sourceComment.id === undefined) {
     return undefined
@@ -407,6 +466,11 @@ function findExistingPRComment(
   return existingComments.find(comment => {
     if (!CommentFormatter.isCommentSynced(comment.body)) {
       return false
+    }
+
+    const meta = parseSyncMeta(comment.body)
+    if (meta?.type === 'comment') {
+      return meta.platform === sourcePlatform && meta.id === sourceComment.id
     }
 
     const originalCommentId = CommentFormatter.extractOriginalCommentId(

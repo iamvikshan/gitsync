@@ -16,6 +16,7 @@ function findMatchingTargetIssue(
   targetIssues: Issue[],
   sourcePlatform?: SyncPlatform,
   targetPlatform?: SyncPlatform,
+  allowReverseMeta = false,
 ): Issue | undefined {
   // Prefer hidden sync metadata match when source number is known
   if (sourceIssue.number !== undefined) {
@@ -30,20 +31,28 @@ function findMatchingTargetIssue(
     if (byMeta) return byMeta
   }
 
-  // Reverse metadata match: source issue itself was synced from one of targetIssues
+  // Reverse metadata match: only allowed when bidirectional issue sync is enabled,
+  // and never selects a target that already carries a gitsync:meta marker.
   const sourceMeta = parseSyncMeta(sourceIssue.body)
   if (
+    allowReverseMeta &&
     sourceMeta?.type === 'issue' &&
     (!targetPlatform || sourceMeta.platform === targetPlatform)
   ) {
     const bySourceMeta = targetIssues.find(
-      targetIssue => targetIssue.number === sourceMeta.id,
+      targetIssue =>
+        targetIssue.number === sourceMeta.id &&
+        !parseSyncMeta(targetIssue.body) &&
+        targetIssue.title === sourceIssue.title,
     )
     if (bySourceMeta) return bySourceMeta
   }
 
+  // Legacy title fallback: never select a target that already carries any gitsync:meta marker
   return targetIssues.find(
-    targetIssue => targetIssue.title === sourceIssue.title,
+    targetIssue =>
+      targetIssue.title === sourceIssue.title &&
+      !parseSyncMeta(targetIssue.body),
   )
 }
 
@@ -52,8 +61,10 @@ export function compareIssues(
   targetIssues: Issue[],
   sourcePlatform?: SyncPlatform,
   targetPlatform?: SyncPlatform,
+  options?: { allowReverseMeta?: boolean },
 ): IssueComparison[] {
   const comparisons: IssueComparison[] = []
+  const allowReverseMeta = options?.allowReverseMeta ?? false
 
   for (const sourceIssue of sourceIssues) {
     const targetIssue = findMatchingTargetIssue(
@@ -61,6 +72,7 @@ export function compareIssues(
       targetIssues,
       sourcePlatform,
       targetPlatform,
+      allowReverseMeta,
     )
 
     if (!targetIssue) {
@@ -134,12 +146,17 @@ export async function syncIssues(
       source instanceof GitHubClient ? 'github' : 'gitlab'
     const targetPlatform: SyncPlatform =
       sourcePlatform === 'github' ? 'gitlab' : 'github'
+    const allowReverseMeta = Boolean(
+      source.config.github.sync?.issues.enabled &&
+      source.config.gitlab.sync?.issues.enabled,
+    )
 
     const issueComparisons = compareIssues(
       sourceIssues,
       targetIssues,
       sourcePlatform,
       targetPlatform,
+      { allowReverseMeta },
     )
 
     core.info('Issue Sync Analysis:')
@@ -190,27 +207,38 @@ export async function syncIssues(
                 target,
                 comparison.sourceIssue,
                 createdTargetNumber,
+                { isNewTarget: true },
               )
             }
             break
           }
           case 'update': {
             core.info(`Updating issue: "${comparison.sourceIssue.title}"`)
-            const sourceLink = await prepareSourceLink(
-              source,
-              comparison.sourceIssue,
-            )
-            const issueToUpdate: Issue = {
-              ...comparison.sourceIssue,
-              body: buildSyncedIssueBody(
-                comparison.sourceIssue.body,
-                sourceLink,
-              ),
+            try {
+              const sourceLink = await prepareSourceLink(
+                source,
+                comparison.sourceIssue,
+              )
+              const issueToUpdate: Issue = {
+                ...comparison.sourceIssue,
+                body: buildSyncedIssueBody(
+                  comparison.sourceIssue.body,
+                  sourceLink,
+                ),
+              }
+              await updateIssue(target, {
+                ...comparison,
+                sourceIssue: issueToUpdate,
+              })
+            } catch (updateError) {
+              core.warning(
+                `Failed to update target issue #${comparison.targetIssue?.number ?? 'unknown'} ("${comparison.sourceIssue.title}"): ${
+                  updateError instanceof Error
+                    ? updateError.message
+                    : String(updateError)
+                }`,
+              )
             }
-            await updateIssue(target, {
-              ...comparison,
-              sourceIssue: issueToUpdate,
-            })
 
             if (
               commentSyncOptions.enabled &&
@@ -304,6 +332,7 @@ export async function syncIssueComments(
   target: GitHubClient | GitLabClient,
   sourceIssue: Issue,
   targetIssueNumber: number,
+  options?: { isNewTarget?: boolean },
 ): Promise<void> {
   if (!sourceIssue.comments || sourceIssue.comments.length === 0) {
     return
@@ -335,10 +364,9 @@ export async function syncIssueComments(
   )
 
   try {
-    const existingComments = await getExistingTargetComments(
-      target,
-      targetIssueNumber,
-    )
+    const existingComments = options?.isNewTarget
+      ? []
+      : await getExistingTargetComments(target, targetIssueNumber)
 
     for (const sourceComment of nativeComments) {
       const formattedComment = CommentFormatter.formatSyncedComment(
@@ -351,6 +379,7 @@ export async function syncIssueComments(
       const existingComment = findExistingComment(
         sourceComment,
         existingComments,
+        sourcePlatform,
       )
 
       if (existingComment) {
@@ -390,15 +419,20 @@ async function getExistingTargetComments(
   issueNumber: number,
 ): Promise<Comment[]> {
   if (target instanceof GitHubClient) {
-    return target.issue.fetchIssueComments(issueNumber)
+    return target.issue.fetchIssueCommentsStrict(issueNumber, {
+      includeSourceUrl: false,
+    })
   } else {
-    return target.issues.fetchIssueComments(issueNumber)
+    return target.issues.fetchIssueCommentsStrict(issueNumber, {
+      includeSourceUrl: false,
+    })
   }
 }
 
 function findExistingComment(
   sourceComment: Comment,
   existingComments: Comment[],
+  sourcePlatform: SyncPlatform,
 ): Comment | undefined {
   if (sourceComment.id === undefined) {
     return undefined
@@ -407,6 +441,11 @@ function findExistingComment(
   return existingComments.find(comment => {
     if (!CommentFormatter.isCommentSynced(comment.body)) {
       return false
+    }
+
+    const meta = parseSyncMeta(comment.body)
+    if (meta?.type === 'comment') {
+      return meta.platform === sourcePlatform && meta.id === sourceComment.id
     }
 
     const originalCommentId = CommentFormatter.extractOriginalCommentId(

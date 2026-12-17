@@ -14,12 +14,13 @@ const SYNC_META_GLOBAL_REGEX =
   /\s*<!--\s*gitsync:meta\s+platform=(?:github|gitlab)\s+type=(?:issue|pr|comment)\s+id=\d+\s*-->\s*/g
 
 /**
- * Matches one or more synced footer blocks appended by gitsync (both current
- * plain-text footers and legacy emoji footers) so repeated legacy footers are
- * stripped cleanly on upgrade.
+ * Matches bounded gitsync footer blocks (both current plain-text footers and
+ * legacy emoji footers) without consuming user-authored content appended below
+ * a footer or user sections that only share the heading without generated
+ * footer artifacts. Always used with `.replace()`, never `.test()`.
  */
 const SYNC_FOOTER_REGEX =
-  /(?:\r?\n)*---(?:\r?\n)+\*\*(?:[^\n]*\s)?Synced from (?:GitHub|GitLab)\*\*[\s\S]*$/i
+  /(?:\r?\n)*---(?:\r?\n)+\*\*(?:[^\r\n]*\s)?Synced from (?:GitHub|GitLab)\*\*(?=(?:\r?\n)+(?:-\s+\*\*(?:Original Issue|Repository|Platform)\*\*:|>\s*(?:\u{1F4AC}\s*)?\*\*Note\*\*:|<!--\s*gitsync:meta\s+))(?:(?:\r?\n)+-\s+\*\*(?:Original Issue|Repository|Platform)\*\*:[^\r\n]*){0,3}(?:(?:\r?\n)+>\s*(?:\u{1F4AC}\s*)?\*\*Note\*\*:[^\r\n]*)?(?:(?:\r?\n)+<!--\s*gitsync:meta\s+platform=(?:github|gitlab)\s+type=(?:issue|pr|comment)\s+id=\d+\s*-->)?/giu
 
 export function formatSyncMeta(meta: SyncMeta): string {
   return `<!-- gitsync:meta platform=${meta.platform} type=${meta.type} id=${meta.id} -->`
@@ -51,5 +52,6 @@ export function stripSyncFooter(body: string): string {
   return body
     .replace(SYNC_FOOTER_REGEX, '')
     .replace(SYNC_META_GLOBAL_REGEX, '\n')
+    .replace(/(?:\r?\n){3,}/g, '\n\n')
     .trim()
 }

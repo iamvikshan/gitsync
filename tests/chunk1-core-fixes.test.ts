@@ -104,6 +104,10 @@ describe('#96 one-way issue and PR sync direction guards', () => {
     const config = buildConfig({ ghIssues: true, glIssues: false })
 
     const mockOctokit = {
+      paginate: async (
+        fn: (params: Record<string, unknown>) => Promise<{ data: unknown[] }>,
+        params: Record<string, unknown>,
+      ) => (await fn(params)).data,
       rest: {
         issues: {
           listForRepo: mock(async () => ({
@@ -286,6 +290,10 @@ describe('#96 one-way issue and PR sync direction guards', () => {
     }))
 
     const mockOctokit = {
+      paginate: async (
+        fn: (params: Record<string, unknown>) => Promise<{ data: unknown[] }>,
+        params: Record<string, unknown>,
+      ) => (await fn(params)).data,
       rest: {
         pulls: {
           list: mock(async () => ({
@@ -646,6 +654,10 @@ describe('Finding 2: Directional comment gating and target dedupe', () => {
       ],
     }))
     const mockOctokit = {
+      paginate: async (
+        fn: (params: Record<string, unknown>) => Promise<{ data: unknown[] }>,
+        params: Record<string, unknown>,
+      ) => (await fn(params)).data,
       rest: {
         issues: {
           listForRepo: mock(async () => ({
@@ -907,7 +919,9 @@ describe('Finding 1: prepareSourceLink, loader throws, and configValidator PR-on
       await expect(loadConfig()).rejects.toThrow('Empty configuration file')
 
       process.env.INPUT_CONFIG_PATH = arrayPath
-      await expect(loadConfig()).rejects.toThrow('Empty or invalid configuration')
+      await expect(loadConfig()).rejects.toThrow(
+        'Empty or invalid configuration',
+      )
 
       expect(setFailedSpy).toHaveBeenCalledTimes(2)
     } finally {
