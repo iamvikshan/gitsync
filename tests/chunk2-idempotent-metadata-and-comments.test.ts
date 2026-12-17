@@ -8,8 +8,13 @@ import {
   CommentFormatter,
   getCommentSyncOptions,
 } from '../src/utils/commentUtils'
-import { compareIssues, syncIssues } from '../src/sync/issueSync'
+import {
+  compareIssues,
+  prepareSourceLink,
+  syncIssues,
+} from '../src/sync/issueSync'
 import { syncPullRequests } from '../src/sync/prSync'
+import { IssueHelper } from '../src/helpers/issueHelper'
 import { PullRequestHelper } from '../src/helpers/pullRequestHelper'
 import { GitHubClient } from '../src/structures/GitHub'
 import { GitLabClient } from '../src/structures/GitLab'
@@ -107,6 +112,86 @@ describe('#98 syncMetadata and idempotent footer stripping', () => {
     expect(stripSyncFooter(stacked)).toBe('Original description here.')
   })
 
+  test('preserves user edits appended below a footer and detects them as a diff', () => {
+    const targetWithAppendedEdit = `Original description.
+
+---
+
+**Synced from GitHub**
+- **Original Issue**: [Fix bug](https://github.com/o/r/issues/7)
+- **Repository**: [o/r](https://github.com/o/r)
+- **Platform**: GitHub
+
+> **Note**: For the complete discussion history and comments, please refer to the original issue above.
+<!-- gitsync:meta platform=github type=issue id=7 -->
+
+User follow-up note appended below footer.`
+
+    expect(stripSyncFooter(targetWithAppendedEdit)).toBe(
+      'Original description.\n\nUser follow-up note appended below footer.',
+    )
+
+    const result = compareIssues(
+      [
+        {
+          number: 7,
+          title: 'Fix bug',
+          body: 'Original description.',
+          labels: ['synced'],
+          state: 'open',
+        },
+      ],
+      [
+        {
+          number: 99,
+          title: 'Fix bug',
+          body: targetWithAppendedEdit,
+          labels: ['synced'],
+          state: 'open',
+        },
+      ],
+      'github',
+      'gitlab',
+    )
+    expect(result[0]?.action).toBe('update')
+  })
+
+  test('preserves user-authored sections sharing the heading without generated artifacts', () => {
+    const userDoc = `Intro paragraph.
+
+---
+
+**Synced from GitHub**
+This is a user-authored section explaining our mirror workflow.`
+
+    expect(stripSyncFooter(userDoc)).toBe(userDoc)
+  })
+
+  test('round-trips prepareSourceLink output cleanly through stripSyncFooter', async () => {
+    const config = buildConfig()
+    const ghClient = new GitHubClient(config, {
+      owner: 'octocat',
+      repo: 'hello-world',
+    })
+    ghClient.getRepoInfo = mock(async () => ({
+      owner: 'octocat',
+      repo: 'hello-world',
+      description: '',
+      url: 'https://github.com/octocat/hello-world',
+    }))
+
+    const rawBody = 'Line 1\n\nLine 2'
+    const link = await prepareSourceLink(ghClient, {
+      number: 15,
+      title: 'Round trip',
+      body: rawBody,
+      labels: [],
+      state: 'open',
+    })
+    const combined = `${stripSyncFooter(rawBody)}\n\n${link}`
+    expect(stripSyncFooter(combined)).toBe(stripSyncFooter(rawBody))
+  })
+
   test('compareIssues skips synced issues whose clean body matches source', () => {
     const source: Issue[] = [
       {
@@ -173,7 +258,7 @@ describe('CommentFormatter markers, echo detection, and deterministic updates', 
 })
 
 describe('issueSync target number routing, echo-loop prevention, and skipped-issue comments', () => {
-  test('uses created target issue number (not source number) and skips already-synced comments', async () => {
+  test('uses created target issue number, skips target comment fetch on new targets, and skips already-synced comments', async () => {
     const config = buildConfig({ ghIssues: true, ghIssueComments: true })
     const ghClient = new GitHubClient(config, {
       owner: 'octocat',
@@ -220,12 +305,15 @@ describe('issueSync target number routing, echo-loop prevention, and skipped-iss
     // Target creates issue #88 (different from source #12!)
     glClient.createIssue = mock(async () => 88)
 
+    const fetchStrictMock = mock(async () => [])
     const createCommentMock = mock(async () => {})
-    glClient.issues.fetchIssueComments = mock(async () => [])
+    glClient.issues.fetchIssueCommentsStrict = fetchStrictMock
     glClient.issues.createIssueComment = createCommentMock
 
     await syncIssues(ghClient, glClient)
 
+    // Newly created target issue must skip target comment fetch
+    expect(fetchStrictMock).toHaveBeenCalledTimes(0)
     expect(createCommentMock).toHaveBeenCalledTimes(1)
     // Must target GitLab issue #88, NOT source #12
     expect(createCommentMock.mock.calls[0]?.[0]).toBe(88)
@@ -274,7 +362,7 @@ describe('issueSync target number routing, echo-loop prevention, and skipped-iss
     ])
 
     const createCommentMock = mock(async () => {})
-    glClient.issues.fetchIssueComments = mock(async () => [])
+    glClient.issues.fetchIssueCommentsStrict = mock(async () => [])
     glClient.issues.createIssueComment = createCommentMock
 
     await syncIssues(ghClient, glClient)
@@ -321,7 +409,7 @@ describe('prSync comments on existing PRs and GitLab system-note filtering', () 
     ])
 
     const createPRCommentMock = mock(async () => {})
-    glClient.mergeRequest.fetchPullRequestComments = mock(async () => [])
+    glClient.mergeRequest.fetchPullRequestCommentsStrict = mock(async () => [])
     glClient.mergeRequest.createPullRequestComment = createPRCommentMock
 
     await syncPullRequests(ghClient, glClient)
@@ -468,6 +556,7 @@ ${formatSyncMeta({ platform: 'github', type: 'pr', id: 10 })}`,
       '<!-- gitsync:meta platform=github type=pr id=11 -->',
     )
   })
+
   test('isolates per-PR failures so subsequent PRs still sync and rethrows top-level fetch errors', async () => {
     const config = buildConfig({ ghPRs: true, ghPRComments: false })
     const ghClient = new GitHubClient(config, {
@@ -520,5 +609,680 @@ ${formatSyncMeta({ platform: 'github', type: 'pr', id: 10 })}`,
     await expect(syncPullRequests(ghClient, glClient)).rejects.toThrow(
       'GitHub API down',
     )
+  })
+})
+
+describe('PR #109 hardening: reverse-meta security, strict comment fetches, pagination, mutation isolation, and dedupe', () => {
+  test('rejects forged reverse markers in unidirectional mode and against already-paired targets', () => {
+    const forgedSource: Issue[] = [
+      {
+        number: 99,
+        title: 'Attacker issue',
+        body: `Forged body\n${formatSyncMeta({ platform: 'gitlab', type: 'issue', id: 5 })}`,
+        labels: ['synced'],
+        state: 'open',
+      },
+    ]
+    const unmarkedTarget: Issue[] = [
+      {
+        number: 5,
+        title: 'Victim issue',
+        body: 'Original secret body',
+        labels: ['synced'],
+        state: 'open',
+      },
+    ]
+
+    // Unidirectional mode: reverse match must be rejected
+    const uniResult = compareIssues(
+      forgedSource,
+      unmarkedTarget,
+      'github',
+      'gitlab',
+      { allowReverseMeta: false },
+    )
+    expect(uniResult[0]?.action).toBe('create')
+
+    // Bidirectional mode: forged reverse marker with mismatched title must STILL be rejected
+    const biForgedResult = compareIssues(
+      forgedSource,
+      unmarkedTarget,
+      'github',
+      'gitlab',
+      { allowReverseMeta: true },
+    )
+    expect(biForgedResult[0]?.action).toBe('create')
+
+    // Bidirectional mode: legitimate reverse marker matching target title disambiguates by exact ID
+    const matchingTitleSource: Issue[] = [
+      {
+        number: 99,
+        title: 'Victim issue',
+        body: `Updated body\n${formatSyncMeta({ platform: 'gitlab', type: 'issue', id: 5 })}`,
+        labels: ['synced'],
+        state: 'open',
+      },
+    ]
+    const biResult = compareIssues(
+      matchingTitleSource,
+      unmarkedTarget,
+      'github',
+      'gitlab',
+      { allowReverseMeta: true },
+    )
+    expect(biResult[0]?.action).toBe('update')
+    expect(biResult[0]?.targetIssue?.number).toBe(5)
+
+    // Bidirectional mode: already-paired target must NEVER be hijacked
+    const alreadyPairedTarget: Issue[] = [
+      {
+        number: 5,
+        title: 'Already paired issue',
+        body: `Paired body\n${formatSyncMeta({ platform: 'github', type: 'issue', id: 1 })}`,
+        labels: ['synced'],
+        state: 'open',
+      },
+    ]
+    const hijackResult = compareIssues(
+      forgedSource,
+      alreadyPairedTarget,
+      'github',
+      'gitlab',
+      { allowReverseMeta: true },
+    )
+    expect(hijackResult[0]?.action).toBe('create')
+  })
+
+  test('legacy title fallback never selects a target that already carries a gitsync:meta marker', () => {
+    const source: Issue[] = [
+      {
+        number: 20,
+        title: 'Duplicate title',
+        body: 'New source body',
+        labels: ['synced'],
+        state: 'open',
+      },
+    ]
+    const target: Issue[] = [
+      {
+        number: 10,
+        title: 'Duplicate title',
+        body: `Paired with GH #1\n${formatSyncMeta({ platform: 'github', type: 'issue', id: 1 })}`,
+        labels: ['synced'],
+        state: 'open',
+      },
+    ]
+
+    const result = compareIssues(source, target, 'github', 'gitlab', {
+      allowReverseMeta: true,
+    })
+    expect(result[0]?.action).toBe('create')
+  })
+
+  test('aborts comment sync without duplicating when client-level target comment fetch throws', async () => {
+    const config = buildConfig({
+      ghIssues: true,
+      glIssues: false,
+      ghIssueComments: true,
+      ghPRs: true,
+      glPRs: false,
+      ghPRComments: true,
+    })
+
+    // 1. Issue path: GitLab IssueNotes.all throws
+    const ghClient = new GitHubClient(config, {
+      owner: 'octocat',
+      repo: 'hello-world',
+    })
+    const glClient = new GitLabClient(config, {
+      owner: 'gl-user',
+      repo: 'hello-world',
+    })
+
+    ghClient.syncIssues = mock(async () => [
+      {
+        number: 12,
+        title: 'Existing issue',
+        body: 'Same body',
+        labels: ['synced'],
+        state: 'open',
+        comments: [
+          {
+            id: 500,
+            body: 'must not duplicate',
+            author: 'alice',
+            createdAt: '2026-01-01T00:00:00Z',
+          },
+        ],
+      },
+    ])
+    glClient.syncIssues = mock(async () => [
+      {
+        number: 44,
+        title: 'Existing issue',
+        body: `Same body\n${formatSyncMeta({ platform: 'github', type: 'issue', id: 12 })}`,
+        labels: ['synced'],
+        state: 'open',
+      },
+    ])
+
+    const createIssueNoteMock = mock(async () => {})
+    const editIssueNoteMock = mock(async () => {})
+    const failingGitlab = {
+      IssueNotes: {
+        all: mock(async () => {
+          throw new Error('503 Service Unavailable')
+        }),
+        create: createIssueNoteMock,
+        edit: editIssueNoteMock,
+      },
+    }
+    glClient.issues = new IssueHelper(
+      failingGitlab as never,
+      'gitlab',
+      { owner: 'gl-user', repo: 'hello-world' },
+      config,
+      async () => 42,
+    )
+
+    await syncIssues(ghClient, glClient)
+    expect(createIssueNoteMock).toHaveBeenCalledTimes(0)
+    expect(editIssueNoteMock).toHaveBeenCalledTimes(0)
+
+    // 2. PR path: GitHub octokit.paginate(listComments) throws
+    const glSource = new GitLabClient(
+      buildConfig({ glPRs: true, ghPRs: false, glPRComments: true }),
+      { owner: 'gl-user', repo: 'hello-world' },
+    )
+    const ghTarget = new GitHubClient(
+      buildConfig({ glPRs: true, ghPRs: false, glPRComments: true }),
+      { owner: 'octocat', repo: 'hello-world' },
+    )
+
+    glSource.syncPullRequests = mock(async () => [
+      {
+        id: 1,
+        number: 7,
+        title: 'Existing MR',
+        description: 'body',
+        sourceBranch: 'feat',
+        targetBranch: 'main',
+        labels: ['synced'],
+        state: 'open',
+        comments: [
+          {
+            id: 600,
+            body: 'must not duplicate on PR',
+            author: 'bob',
+            createdAt: '2026-01-01T00:00:00Z',
+          },
+        ],
+      },
+    ])
+    ghTarget.syncPullRequests = mock(async () => [
+      {
+        id: 2,
+        number: 18,
+        title: 'Existing MR',
+        description: `body\n${formatSyncMeta({ platform: 'gitlab', type: 'pr', id: 7 })}`,
+        sourceBranch: 'feat',
+        targetBranch: 'main',
+        labels: ['synced'],
+        state: 'open',
+      },
+    ])
+
+    const createPRCommentMock = mock(async () => {})
+    const updatePRCommentMock = mock(async () => {})
+    const failingOctokit = {
+      paginate: mock(async () => {
+        throw new Error('502 Bad Gateway')
+      }),
+      rest: {
+        issues: {
+          listComments: mock(async () => ({ data: [] })),
+          createComment: createPRCommentMock,
+          updateComment: updatePRCommentMock,
+        },
+      },
+    }
+    ghTarget.pullRequest = new PullRequestHelper(
+      failingOctokit as never,
+      'github',
+      { owner: 'octocat', repo: 'hello-world' },
+      ghTarget.config,
+    )
+
+    await syncPullRequests(glSource, ghTarget)
+    expect(createPRCommentMock).toHaveBeenCalledTimes(0)
+    expect(updatePRCommentMock).toHaveBeenCalledTimes(0)
+  })
+
+  test('paginates >100 GitHub PR comments so page-2 synced comment is matched without re-posting', async () => {
+    const config = buildConfig({
+      glPRs: true,
+      ghPRs: false,
+      glPRComments: true,
+    })
+    const glSource = new GitLabClient(config, {
+      owner: 'gl-user',
+      repo: 'hello-world',
+    })
+    const ghTarget = new GitHubClient(config, {
+      owner: 'octocat',
+      repo: 'hello-world',
+    })
+
+    const sourceComment = {
+      id: 777,
+      body: 'already synced comment on page 2',
+      author: 'alice',
+      createdAt: '2026-01-01T00:00:00Z',
+    }
+    const formattedOnTarget = CommentFormatter.formatSyncedComment(
+      sourceComment,
+      glSource,
+      7,
+      getCommentSyncOptions(config, 'pullRequests', 'gitlab'),
+    )
+
+    glSource.syncPullRequests = mock(async () => [
+      {
+        id: 1,
+        number: 7,
+        title: 'Busy MR',
+        description: 'body',
+        sourceBranch: 'feat',
+        targetBranch: 'main',
+        labels: ['synced'],
+        state: 'open',
+        comments: [sourceComment],
+      },
+    ])
+    ghTarget.syncPullRequests = mock(async () => [
+      {
+        id: 2,
+        number: 18,
+        title: 'Busy MR',
+        description: `body\n${formatSyncMeta({ platform: 'gitlab', type: 'pr', id: 7 })}`,
+        sourceBranch: 'feat',
+        targetBranch: 'main',
+        labels: ['synced'],
+        state: 'open',
+      },
+    ])
+
+    const page1 = Array.from({ length: 100 }, (_, i) => ({
+      id: i + 1,
+      body: `regular comment ${i + 1}`,
+      user: { login: 'dev' },
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+      html_url: `https://github.com/octocat/hello-world/pull/18#issuecomment-${i + 1}`,
+    }))
+    const page2 = [
+      {
+        id: 101,
+        body: formattedOnTarget,
+        user: { login: 'bot' },
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+        html_url:
+          'https://github.com/octocat/hello-world/pull/18#issuecomment-101',
+      },
+    ]
+
+    const createCommentMock = mock(async () => {})
+    const paginateMock = mock(async () => [...page1, ...page2])
+    const mockOctokit = {
+      paginate: paginateMock,
+      rest: {
+        issues: {
+          listComments: mock(async () => ({ data: page1 })),
+          createComment: createCommentMock,
+          updateComment: mock(async () => {}),
+        },
+      },
+    }
+    ghTarget.pullRequest = new PullRequestHelper(
+      mockOctokit as never,
+      'github',
+      { owner: 'octocat', repo: 'hello-world' },
+      config,
+    )
+
+    await syncPullRequests(glSource, ghTarget)
+    expect(paginateMock).toHaveBeenCalledTimes(1)
+    expect(createCommentMock).toHaveBeenCalledTimes(0)
+  })
+
+  test('bounds GitHub per-issue concurrent comment fetches to concurrency 5', async () => {
+    const config = buildConfig({ ghIssues: true, ghIssueComments: true })
+    let inFlight = 0
+    let maxInFlight = 0
+
+    const mockOctokit = {
+      paginate: mock(
+        async (
+          fn: (params: Record<string, unknown>) => Promise<{ data: unknown[] }>,
+          params: Record<string, unknown>,
+        ) => (await fn(params)).data,
+      ),
+      rest: {
+        issues: {
+          listForRepo: mock(async () => ({
+            data: Array.from({ length: 12 }, (_, i) => ({
+              number: i + 1,
+              title: `Issue ${i + 1}`,
+              body: 'body',
+              state: 'open',
+              labels: [],
+            })),
+          })),
+          listComments: mock(async () => {
+            inFlight += 1
+            if (inFlight > maxInFlight) maxInFlight = inFlight
+            await new Promise(resolve => setTimeout(resolve, 10))
+            inFlight -= 1
+            return { data: [] }
+          }),
+        },
+      },
+    }
+
+    const helper = new IssueHelper(
+      mockOctokit as never,
+      'github',
+      { owner: 'octocat', repo: 'hello-world' },
+      config,
+    )
+
+    const issues = await helper.syncIssues()
+    expect(issues).toHaveLength(12)
+    expect(maxInFlight).toBeLessThanOrEqual(5)
+    expect(maxInFlight).toBeGreaterThan(1)
+  })
+
+  test('isolates existing-target update/close failures so comments still sync on both issues and PRs', async () => {
+    const config = buildConfig({
+      ghIssues: true,
+      ghIssueComments: true,
+      ghPRs: true,
+      ghPRComments: true,
+    })
+    const ghClient = new GitHubClient(config, {
+      owner: 'octocat',
+      repo: 'hello-world',
+    })
+    const glClient = new GitLabClient(config, {
+      owner: 'gl-user',
+      repo: 'hello-world',
+    })
+
+    // 1. Existing PR update throws, comments still sync
+    ghClient.syncPullRequests = mock(async () => [
+      {
+        id: 1,
+        number: 10,
+        title: 'Updated title',
+        description: 'new desc',
+        sourceBranch: 'feat',
+        targetBranch: 'main',
+        labels: ['synced'],
+        state: 'open',
+        comments: [
+          {
+            id: 301,
+            body: 'comment after failed update',
+            author: 'alice',
+            createdAt: '2026-01-01T00:00:00Z',
+          },
+        ],
+      },
+    ])
+    glClient.syncPullRequests = mock(async () => [
+      {
+        id: 2,
+        number: 25,
+        title: 'Old title',
+        description: `old desc\n${formatSyncMeta({ platform: 'github', type: 'pr', id: 10 })}`,
+        sourceBranch: 'feat',
+        targetBranch: 'main',
+        labels: ['synced'],
+        state: 'open',
+      },
+    ])
+    glClient.updatePullRequest = mock(async () => {
+      throw new Error('422 validation failed')
+    })
+    const createPRCommentMock = mock(async () => {})
+    glClient.mergeRequest.fetchPullRequestCommentsStrict = mock(async () => [])
+    glClient.mergeRequest.createPullRequestComment = createPRCommentMock
+
+    await syncPullRequests(ghClient, glClient)
+    expect(createPRCommentMock).toHaveBeenCalledTimes(1)
+    expect(createPRCommentMock.mock.calls[0]?.[0]).toBe(25)
+
+    // 2. Existing issue update throws, comments still sync
+    ghClient.syncIssues = mock(async () => [
+      {
+        number: 11,
+        title: 'Updated issue title',
+        body: 'new body',
+        labels: ['synced'],
+        state: 'open',
+        comments: [
+          {
+            id: 302,
+            body: 'issue comment after failed update',
+            author: 'bob',
+            createdAt: '2026-01-01T00:00:00Z',
+          },
+        ],
+      },
+    ])
+    ghClient.getRepoInfo = mock(async () => ({
+      owner: 'octocat',
+      repo: 'hello-world',
+      description: '',
+      url: 'https://github.com/octocat/hello-world',
+    }))
+    glClient.syncIssues = mock(async () => [
+      {
+        number: 26,
+        title: 'Old issue title',
+        body: `old body\n${formatSyncMeta({ platform: 'github', type: 'issue', id: 11 })}`,
+        labels: ['synced'],
+        state: 'open',
+      },
+    ])
+    glClient.updateIssue = mock(async () => {
+      throw new Error('403 forbidden')
+    })
+    const createIssueCommentMock = mock(async () => {})
+    glClient.issues.fetchIssueCommentsStrict = mock(async () => [])
+    glClient.issues.createIssueComment = createIssueCommentMock
+
+    await syncIssues(ghClient, glClient)
+    expect(createIssueCommentMock).toHaveBeenCalledTimes(1)
+    expect(createIssueCommentMock.mock.calls[0]?.[0]).toBe(26)
+  })
+
+  test('hoists getRepoUrl once in syncGitLabMergeRequests and skips getRepoUrl on strict target dedupe', async () => {
+    const config = buildConfig({ glPRs: true, glPRComments: true })
+    const getRepoUrlMock = mock(
+      async () => 'https://gitlab.com/org/team/my-repo',
+    )
+    const mockGitlab = {
+      MergeRequests: {
+        all: mock(async () => [
+          {
+            id: 1,
+            iid: 1,
+            title: 'MR 1',
+            description: '',
+            source_branch: 'a',
+            target_branch: 'main',
+            labels: [],
+            state: 'opened',
+          },
+          {
+            id: 2,
+            iid: 2,
+            title: 'MR 2',
+            description: '',
+            source_branch: 'b',
+            target_branch: 'main',
+            labels: [],
+            state: 'opened',
+          },
+          {
+            id: 3,
+            iid: 3,
+            title: 'MR 3',
+            description: '',
+            source_branch: 'c',
+            target_branch: 'main',
+            labels: [],
+            state: 'opened',
+          },
+        ]),
+      },
+      MergeRequestNotes: {
+        all: mock(async () => [
+          {
+            id: 10,
+            body: 'hello',
+            system: false,
+            author: { username: 'dev' },
+            created_at: '2026-01-01T00:00:00Z',
+            updated_at: '2026-01-01T00:00:00Z',
+          },
+        ]),
+      },
+    }
+
+    const helper = new PullRequestHelper(
+      mockGitlab as never,
+      'gitlab',
+      { owner: '', repo: '' },
+      config,
+      async () => 42,
+      getRepoUrlMock,
+    )
+
+    const mrs = await helper.syncPullRequests()
+    expect(mrs).toHaveLength(3)
+    expect(getRepoUrlMock).toHaveBeenCalledTimes(1)
+    expect(mrs[0]?.comments?.[0]?.sourceUrl).toBe(
+      'https://gitlab.com/org/team/my-repo/-/merge_requests/1#note_10',
+    )
+
+    // Target dedupe strict fetch with includeSourceUrl: false must NOT call getRepoUrl
+    getRepoUrlMock.mockClear()
+    const dedupeComments = await helper.fetchPullRequestCommentsStrict(1, {
+      includeSourceUrl: false,
+    })
+    expect(dedupeComments).toHaveLength(1)
+    expect(getRepoUrlMock).toHaveBeenCalledTimes(0)
+    expect(dedupeComments[0]?.sourceUrl).toBeUndefined()
+  })
+
+  test('ignores target comment gitsync:meta marker when platform mismatches sourcePlatform', async () => {
+    const config = buildConfig({ ghIssues: true, ghIssueComments: true })
+    const ghClient = new GitHubClient(config, {
+      owner: 'octocat',
+      repo: 'hello-world',
+    })
+    const glClient = new GitLabClient(config, {
+      owner: 'gl-user',
+      repo: 'hello-world',
+    })
+
+    ghClient.syncIssues = mock(async () => [
+      {
+        number: 12,
+        title: 'Existing issue',
+        body: 'Same body',
+        labels: ['synced'],
+        state: 'open',
+        comments: [
+          {
+            id: 404,
+            body: 'native GH comment #404',
+            author: 'alice',
+            createdAt: '2026-01-01T00:00:00Z',
+          },
+        ],
+      },
+    ])
+    glClient.syncIssues = mock(async () => [
+      {
+        number: 44,
+        title: 'Existing issue',
+        body: `Same body\n${formatSyncMeta({ platform: 'github', type: 'issue', id: 12 })}`,
+        labels: ['synced'],
+        state: 'open',
+      },
+    ])
+
+    // Target already has a synced comment with same id=404, but platform=gitlab (wrong platform!)
+    glClient.issues.fetchIssueCommentsStrict = mock(async () => [
+      {
+        id: 900,
+        body: `**Comment by @someone on GitLab**\n\n> unrelated\n${formatSyncMeta({ platform: 'gitlab', type: 'comment', id: 404 })}`,
+        author: 'bot',
+        createdAt: '2026-01-01T00:00:00Z',
+      },
+    ])
+
+    const createCommentMock = mock(async () => {})
+    glClient.issues.createIssueComment = createCommentMock
+
+    await syncIssues(ghClient, glClient)
+    expect(createCommentMock).toHaveBeenCalledTimes(1)
+    const postedBody = String(createCommentMock.mock.calls[0]?.[1])
+    expect(postedBody).toContain('native GH comment')
+    expect(postedBody).toContain(
+      '<!-- gitsync:meta platform=github type=comment id=404 -->',
+    )
+  })
+
+  test('closes newly created GitHub issue when source issue state is closed and returns created number', async () => {
+    const config = buildConfig({ ghIssues: true })
+    const createMock = mock(async () => ({ data: { number: 73 } }))
+    const updateMock = mock(async () => ({ data: { number: 73 } }))
+    const mockOctokit = {
+      rest: {
+        issues: {
+          create: createMock,
+          update: updateMock,
+        },
+      },
+    }
+
+    const helper = new IssueHelper(
+      mockOctokit as never,
+      'github',
+      { owner: 'octocat', repo: 'hello-world' },
+      config,
+    )
+
+    const createdNumber = await helper.createIssue({
+      title: 'Closed upstream issue',
+      body: 'Already resolved',
+      labels: ['bug'],
+      state: 'closed',
+    })
+
+    expect(createdNumber).toBe(73)
+    expect(createMock).toHaveBeenCalledTimes(1)
+    expect(updateMock).toHaveBeenCalledTimes(1)
+    expect(updateMock.mock.calls[0]?.[0]).toMatchObject({
+      owner: 'octocat',
+      repo: 'hello-world',
+      issue_number: 73,
+      state: 'closed',
+    })
   })
 })
