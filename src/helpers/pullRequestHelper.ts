@@ -73,22 +73,57 @@ export class PullRequestHelper {
         prs,
         GITHUB_FETCH_CONCURRENCY,
         async (pr): Promise<PullRequest> => {
-          const comments = shouldFetchComments
-            ? await octokit.paginate(octokit.rest.issues.listComments, {
-                ...this.repo,
-                issue_number: pr.number,
-                per_page: 100,
-              })
-            : []
+          let comments: Array<{
+            id: number
+            body?: string | null
+            user?: { login?: string } | null
+            created_at: string
+            updated_at?: string
+            html_url?: string
+          }> = []
+          if (shouldFetchComments) {
+            try {
+              comments = await octokit.paginate(
+                octokit.rest.issues.listComments,
+                {
+                  ...this.repo,
+                  issue_number: pr.number,
+                  per_page: 100,
+                },
+              )
+            } catch (commentError) {
+              core.warning(
+                `Failed to fetch comments for GitHub PR #${pr.number}: ${
+                  commentError instanceof Error
+                    ? commentError.message
+                    : String(commentError)
+                }`,
+              )
+            }
+          }
 
-          const reviews = await octokit.paginate(
-            octokit.rest.pulls.listReviews,
-            {
+          let reviews: Array<{
+            id: number
+            state: string
+            body?: string | null
+            user?: { login?: string } | null
+            submitted_at?: string | null
+          }> = []
+          try {
+            reviews = await octokit.paginate(octokit.rest.pulls.listReviews, {
               ...this.repo,
               pull_number: pr.number,
               per_page: 100,
-            },
-          )
+            })
+          } catch (reviewError) {
+            core.warning(
+              `Failed to fetch reviews for GitHub PR #${pr.number}: ${
+                reviewError instanceof Error
+                  ? reviewError.message
+                  : String(reviewError)
+              }`,
+            )
+          }
 
           return {
             id: pr.id,

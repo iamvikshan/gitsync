@@ -92,13 +92,14 @@ export async function validateConfig(config: Config): Promise<Config> {
       const needsGitLabToken =
         config.github.enabled &&
         config.gitlab.sync &&
-        Object.values(config.gitlab.sync).some(
-          entity =>
-            typeof entity === 'object' &&
-            entity !== null &&
-            'enabled' in entity &&
-            Boolean((entity as { enabled?: boolean }).enabled),
-        )
+        Object.values(config.gitlab.sync).some(entity => {
+          if (typeof entity !== 'object' || entity === null) return false
+          const syncEntity = entity as {
+            enabled?: boolean
+            comments?: { enabled?: boolean }
+          }
+          return Boolean(syncEntity.enabled || syncEntity.comments?.enabled)
+        })
 
       if (needsGitLabToken && !token) {
         errors.push(
