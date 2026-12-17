@@ -36,7 +36,7 @@ export class TokenManager {
             }
           }
         }
-        core.debug('✓ Loaded .env file for local development')
+        core.debug('[auth] loaded .env file for local development')
       }
     } catch (error) {
       core.debug(

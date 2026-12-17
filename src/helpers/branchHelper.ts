@@ -1,4 +1,7 @@
 import * as core from '@actions/core'
+import { createLogger } from '../utils/logger'
+
+const log = createLogger('branches')
 import * as exec from '@actions/exec'
 import * as path from 'path'
 import * as fs from 'fs'
@@ -107,7 +110,7 @@ export class BranchHelper {
     filterOptions?: BranchFilterOptions,
   ): Promise<Branch[]> {
     const octokit = this.client as InstanceType<typeof GitHub>
-    core.info('\x1b[36m🌿 Fetching GitHub Branches...\x1b[0m')
+    log.debug('fetching GitHub branches')
 
     const branches = await octokit.paginate(octokit.rest.repos.listBranches, {
       ...this.repo,
@@ -154,15 +157,11 @@ export class BranchHelper {
         processedBranches = processedBranches.filter(branch =>
           regex.test(branch.name),
         )
-        core.info(
-          `\x1b[36m🔍 Filtering branches with pattern: ${filterOptions.pattern}\x1b[0m`,
-        )
+        log.debug(`filtering branches with pattern: ${filterOptions.pattern}`)
       }
     }
 
-    core.info(
-      `\x1b[32m✓ Branches Fetched: ${processedBranches.length} branches (${processedBranches.map((branch: Branch) => branch.name).join(', ')})\x1b[0m`,
-    )
+    log.debug(`fetched ${processedBranches.length} GitHub branches`)
     return processedBranches
   }
 
@@ -170,7 +169,7 @@ export class BranchHelper {
     filterOptions?: BranchFilterOptions,
   ): Promise<Branch[]> {
     const gitlab = this.client as Gitlab
-    core.info('\x1b[36m🌿 Fetching GitLab Branches...\x1b[0m')
+    log.debug('fetching GitLab branches')
 
     const projectId = await this.getProjectId!()
     const repo = await gitlab.Projects.show(projectId)
@@ -229,15 +228,11 @@ export class BranchHelper {
         processedBranches = processedBranches.filter(branch =>
           regex.test(branch.name),
         )
-        core.info(
-          `\x1b[36m🔍 Filtering branches with pattern: ${filterOptions.pattern}\x1b[0m`,
-        )
+        log.debug(`filtering branches with pattern: ${filterOptions.pattern}`)
       }
     }
 
-    core.info(
-      `\x1b[32m✓ Branches Fetched: ${processedBranches.length} branches (${processedBranches.map((branch: Branch) => branch.name).join(', ')})\x1b[0m`,
-    )
+    log.debug(`fetched ${processedBranches.length} GitLab branches`)
     return processedBranches
   }
 
@@ -470,7 +465,7 @@ export class BranchHelper {
         const gitlab = this.client as Gitlab
         const projectId = await this.getProjectId!()
         await gitlab.Branches.remove(projectId, name)
-        core.info(`✓ Deleted branch ${name} from GitLab`)
+        log.info(`deleted branch ${name} from GitLab`)
       } catch (error) {
         const errorMessage =
           error instanceof Error ? error.message : String(error)

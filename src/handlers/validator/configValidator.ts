@@ -175,7 +175,7 @@ export async function validateConfig(config: Config): Promise<Config> {
 
     // Throw errors if any exist
     if (errors.length > 0) {
-      core.setFailed('Configuration validation failed')
+      core.setFailed('[config] configuration validation failed')
       errors.forEach(error => error.log())
       throw new ValidationError(
         'EVAL01',
@@ -201,7 +201,5 @@ export async function validateConfig(config: Config): Promise<Config> {
         originalError: error instanceof Error ? error.message : String(error),
       },
     )
-  } finally {
-    core.endGroup()
   }
 }

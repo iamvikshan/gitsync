@@ -57,9 +57,7 @@ export class GitHubClient implements IClient {
     )
     this.tags = new TagHelper(this.octokit, 'github', this.repo, this.config)
     this.perms = new PermsHelper(this.octokit, 'github', this.repo, this.config)
-    core.info(
-      `\x1b[32m✓ GitHub Client Initialized: ${repo.owner}/${repo.repo}\x1b[0m`,
-    )
+    core.debug(`[github] initialized client for ${repo.owner}/${repo.repo}`)
   }
 
   async getRepoInfo() {

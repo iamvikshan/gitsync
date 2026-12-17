@@ -1,4 +1,6 @@
-import * as core from '@actions/core'
+import { createLogger } from '../utils/logger'
+
+const log = createLogger('sync')
 import { Config } from '../../types'
 import { GitHubClient } from '../structures/GitHub'
 import { GitLabClient } from '../structures/GitLab'
@@ -124,14 +126,14 @@ async function runOperationBatch(
   // newly created issues/PRs or their comments.
   for (const syncOp of operations) {
     try {
-      core.info(`Starting: ${syncOp.name}`)
+      log.debug(`starting ${syncOp.name}`)
       await syncOp.operation()
-      core.info(`Completed: ${syncOp.name}`)
+      log.info(`completed ${syncOp.name}`)
       results.push({ name: syncOp.name, status: 'success' })
     } catch (error) {
       const errorMessage =
         error instanceof Error ? error.message : String(error)
-      core.error(`Failed: ${syncOp.name} - ${errorMessage}`)
+      log.error(`failed ${syncOp.name}: ${errorMessage}`)
       results.push({
         name: syncOp.name,
         status: 'failed',

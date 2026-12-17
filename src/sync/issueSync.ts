@@ -1,4 +1,7 @@
 import * as core from '@actions/core'
+import { createLogger } from '../utils/logger'
+
+const log = createLogger('issues')
 import { Issue, IssueComparison, Comment } from '../../types'
 import { GitHubClient } from '../structures/GitHub'
 import { GitLabClient } from '../structures/GitLab'
@@ -233,7 +236,6 @@ export async function syncIssues(
       { allowReverseMeta },
     )
 
-    core.info('Issue Sync Analysis:')
     logSyncPlan(issueComparisons)
     const commentSyncOptions = getCommentSyncOptions(
       source.config,
@@ -243,17 +245,17 @@ export async function syncIssues(
 
     const hasEntityActions = issueComparisons.some(c => c.action !== 'skip')
     if (!hasEntityActions && !commentSyncOptions.enabled) {
-      core.info('Issue synchronization completed')
+      log.debug('issue sync pass finished')
       return
     }
 
-    core.startGroup('Issue Operations')
+    core.startGroup('[issues] operations')
 
     for (const comparison of issueComparisons) {
       try {
         switch (comparison.action) {
           case 'create': {
-            core.info(`Creating issue: "${comparison.sourceIssue.title}"`)
+            log.info(`creating issue "${comparison.sourceIssue.title}"`)
             const sourceLink = await prepareSourceLink(
               source,
               comparison.sourceIssue,
@@ -287,7 +289,7 @@ export async function syncIssues(
             break
           }
           case 'update': {
-            core.info(`Updating issue: "${comparison.sourceIssue.title}"`)
+            log.info(`updating issue "${comparison.sourceIssue.title}"`)
             try {
               const sourceLink = await prepareSourceLink(
                 source,
@@ -305,7 +307,7 @@ export async function syncIssues(
                 sourceIssue: issueToUpdate,
               })
             } catch (updateError) {
-              core.warning(
+              log.warning(
                 `Failed to update target issue #${comparison.targetIssue?.number ?? 'unknown'} ("${comparison.sourceIssue.title}"): ${
                   updateError instanceof Error
                     ? updateError.message
@@ -330,7 +332,7 @@ export async function syncIssues(
             break
           }
           case 'skip': {
-            core.debug(
+            log.debug(
               `Skipping issue "${comparison.sourceIssue.title}" - body/metadata already in sync`,
             )
             if (
@@ -350,7 +352,7 @@ export async function syncIssues(
           }
         }
       } catch (error) {
-        core.warning(
+        log.warning(
           `Failed to process issue "${comparison.sourceIssue.title}": ${
             error instanceof Error ? error.message : String(error)
           }`,
@@ -359,9 +361,9 @@ export async function syncIssues(
     }
 
     core.endGroup()
-    core.info('Issue synchronization completed')
+    log.debug('issue sync pass finished')
   } catch (error) {
-    core.error(
+    log.error(
       `Issue synchronization failed: ${
         error instanceof Error ? error.message : String(error)
       }`,
@@ -523,7 +525,7 @@ export async function syncIssueCommentsOnly(
     }
   }
 
-  core.startGroup('Issue Comment-Only Operations')
+  core.startGroup('[issues] comment-only operations')
   try {
     for (const sourceIssue of sourceIssues) {
       try {
@@ -537,7 +539,7 @@ export async function syncIssueCommentsOnly(
 
         const targetNumber = uniqueTargetBySource.get(sourceIssue)
         if (targetNumber === undefined) {
-          core.debug(
+          log.debug(
             `Skipping comments for unmatched issue "${sourceIssue.title}"`,
           )
           continue
@@ -545,7 +547,7 @@ export async function syncIssueCommentsOnly(
 
         await syncIssueComments(source, target, sourceIssue, targetNumber)
       } catch (error) {
-        core.warning(
+        log.warning(
           `Failed to sync comments for issue "${sourceIssue.title}": ${
             error instanceof Error ? error.message : String(error)
           }`,
@@ -575,7 +577,7 @@ async function updateIssue(
 ): Promise<void> {
   if (!comparison.targetIssue?.number) return
 
-  core.debug(
+  log.debug(
     `Updating target issue #${comparison.targetIssue.number}: ${comparison.sourceIssue.title}`,
   )
 
@@ -697,7 +699,7 @@ export async function syncIssueComments(
             existingComment.id,
             formattedComment,
           )
-          core.debug(
+          log.debug(
             `Updated comment #${existingComment.id} on target issue #${targetIssueNumber}`,
           )
         }
@@ -712,13 +714,13 @@ export async function syncIssueComments(
           continue
         }
         await createTargetComment(target, targetIssueNumber, formattedComment)
-        core.debug(
+        log.debug(
           `Created comment by @${sourceComment.author} on target issue #${targetIssueNumber}`,
         )
       }
     }
   } catch (error) {
-    core.warning(
+    log.warning(
       `Failed to sync comments for issue "${sourceIssue.title}": ${
         error instanceof Error ? error.message : String(error)
       }`,
@@ -772,7 +774,7 @@ function logSyncPlan(comparisons: IssueComparison[]): void {
   const totalActions = create + update
 
   if (totalActions === 0) {
-    core.info('All issues are already in sync')
+    log.info('already in sync')
     return
   }
 
@@ -780,5 +782,5 @@ function logSyncPlan(comparisons: IssueComparison[]): void {
   if (create > 0) actions.push(`Create ${create} issues`)
   if (update > 0) actions.push(`Update ${update} issues`)
 
-  core.info(`Issue Sync Plan: ${actions.join(', ')}`)
+  log.info(`plan: ${actions.join(', ').toLowerCase()}`)
 }

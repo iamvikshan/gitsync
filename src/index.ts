@@ -1,6 +1,8 @@
 // index.ts
 
-import * as core from '@actions/core'
+import { createLogger } from './utils/logger'
+
+const log = createLogger('sync')
 import { getConfig } from './config'
 import { syncBranches, syncBranchesBidirectional } from './sync/branchSync'
 import {
@@ -15,8 +17,7 @@ import { MetadataSync } from './sync/metadataSync'
 async function run(): Promise<void> {
   try {
     // Enhanced startup logging
-    core.info('\x1b[34m🚀 Repository Synchronization Initialized\x1b[0m')
-    core.info('\x1b[90m--------------------------------------------\x1b[0m')
+    log.info('starting repository sync')
 
     // Load configuration
     const config = await getConfig()
@@ -40,17 +41,11 @@ async function run(): Promise<void> {
 
     if (hasGitHubSync || hasGitLabSync) {
       if (hasGitHubSync && hasGitLabSync) {
-        core.info(
-          '\x1b[36m🔄 Starting sync operations between GitHub and GitLab\x1b[0m',
-        )
+        log.info('direction: bidirectional (GitHub <-> GitLab)')
       } else if (hasGitHubSync) {
-        core.info(
-          '\x1b[36m🔄 Starting sync FROM GitHub (GitLab enabled for receiving)\x1b[0m',
-        )
+        log.info('direction: GitHub -> GitLab')
       } else {
-        core.info(
-          '\x1b[36m🔄 Starting sync FROM GitLab (GitHub enabled for receiving)\x1b[0m',
-        )
+        log.info('direction: GitLab -> GitHub')
       }
 
       // Sync operations organized by chronological dependencies
@@ -74,7 +69,7 @@ async function run(): Promise<void> {
         },
         // PHASE 1: Branches (CRITICAL - must run first, with improved bidirectional sync)
         {
-          name: '\x1b[34m🌿 Branches (Bidirectional Sync)\x1b[0m',
+          name: 'branches (bidirectional)',
           enabled:
             hasBothPlatforms &&
             (config.github.sync?.branches.enabled || false) &&
@@ -85,7 +80,7 @@ async function run(): Promise<void> {
         },
         // Fallback to unidirectional sync if only one direction is enabled
         {
-          name: '\x1b[34m🌿 Branches (GitHub → GitLab)\x1b[0m',
+          name: 'branches (GitHub -> GitLab)',
           enabled:
             hasBothPlatforms &&
             (config.github.sync?.branches.enabled || false) &&
@@ -95,7 +90,7 @@ async function run(): Promise<void> {
           },
         },
         {
-          name: '\x1b[34m🌿 Branches (GitLab → GitHub)\x1b[0m',
+          name: 'branches (GitLab -> GitHub)',
           enabled:
             hasBothPlatforms &&
             !(config.github.sync?.branches.enabled || false) &&
@@ -113,7 +108,7 @@ async function run(): Promise<void> {
       }[] = [
         // PHASE 2: Tags (HIGH - depend on branch history)
         {
-          name: '\x1b[36m🏷 Tags (GitHub → GitLab)\x1b[0m',
+          name: 'tags (GitHub -> GitLab)',
           enabled:
             hasBothPlatforms && (config.github.sync?.tags.enabled || false),
           operation: async () => {
@@ -121,7 +116,7 @@ async function run(): Promise<void> {
           },
         },
         {
-          name: '\x1b[36m🏷 Tags (GitLab → GitHub)\x1b[0m',
+          name: 'tags (GitLab -> GitHub)',
           enabled:
             hasBothPlatforms && (config.gitlab.sync?.tags.enabled || false),
           operation: async () => {
@@ -137,7 +132,7 @@ async function run(): Promise<void> {
       }[] = [
         // PHASE 3: Releases (HIGH - depend on tags)
         {
-          name: '\x1b[33m🏷️ Releases (GitHub → GitLab)\x1b[0m',
+          name: 'releases (GitHub -> GitLab)',
           enabled:
             hasBothPlatforms && (config.github.sync?.releases.enabled || false),
           operation: async () => {
@@ -145,7 +140,7 @@ async function run(): Promise<void> {
           },
         },
         {
-          name: '\x1b[33m🏷️ Releases (GitLab → GitHub)\x1b[0m',
+          name: 'releases (GitLab -> GitHub)',
           enabled:
             hasBothPlatforms && (config.gitlab.sync?.releases.enabled || false),
           operation: async () => {
@@ -173,13 +168,11 @@ async function run(): Promise<void> {
       const enabledOperations = allOperations.filter(op => op.enabled)
 
       if (enabledOperations.length === 0) {
-        core.warning('No sync operations are enabled')
+        log.warning('no sync operations are enabled')
         return
       }
 
-      core.info(
-        `\x1b[90m➜ Starting ${enabledOperations.length} sync operations with chronological dependencies...\x1b[0m`,
-      )
+      log.debug(`scheduled ${enabledOperations.length} sync operations`)
 
       // Execute operations in phases to respect dependencies
       const results: unknown[] = []
@@ -187,18 +180,16 @@ async function run(): Promise<void> {
       // PHASE 1: Core operations (branches) - sequential within phase
       const enabledCoreOps = coreOperations.filter(op => op.enabled)
       if (enabledCoreOps.length > 0) {
-        core.info(
-          '\x1b[90m📋 Phase 1: Branch synchronization (foundation)\x1b[0m',
-        )
+        log.debug('phase 1: branches')
         for (const syncOp of enabledCoreOps) {
           try {
             // Skip logging for silent metadata sync
             if (syncOp.name !== 'Repository Metadata Sync') {
-              core.info(`\x1b[90m➜ Starting: ${syncOp.name}\x1b[0m`)
+              log.debug(`starting ${syncOp.name}`)
             }
             await syncOp.operation()
             if (syncOp.name !== 'Repository Metadata Sync') {
-              core.info(`\x1b[32m✓ Completed: ${syncOp.name}\x1b[0m`)
+              log.info(`completed ${syncOp.name}`)
             }
             results.push({ name: syncOp.name, status: 'success' })
           } catch (error) {
@@ -206,9 +197,7 @@ async function run(): Promise<void> {
               error instanceof Error ? error.message : String(error)
             // Skip error logging for silent metadata sync
             if (syncOp.name !== 'Repository Metadata Sync') {
-              core.error(
-                `\x1b[31m❌ Failed: ${syncOp.name} - ${errorMessage}\x1b[0m`,
-              )
+              log.error(`failed ${syncOp.name}: ${errorMessage}`)
             }
             results.push({
               name: syncOp.name,
@@ -222,20 +211,18 @@ async function run(): Promise<void> {
       // PHASE 2: Tag operations - parallel within phase
       const enabledTagOps = tagOperations.filter(op => op.enabled)
       if (enabledTagOps.length > 0) {
-        core.info('\x1b[90m📋 Phase 2: Tag synchronization\x1b[0m')
+        log.debug('phase 2: tags')
         const tagResults = await Promise.allSettled(
           enabledTagOps.map(async syncOp => {
             try {
-              core.info(`\x1b[90m➜ Starting: ${syncOp.name}\x1b[0m`)
+              log.debug(`starting ${syncOp.name}`)
               await syncOp.operation()
-              core.info(`\x1b[32m✓ Completed: ${syncOp.name}\x1b[0m`)
+              log.info(`completed ${syncOp.name}`)
               return { name: syncOp.name, status: 'success' }
             } catch (error) {
               const errorMessage =
                 error instanceof Error ? error.message : String(error)
-              core.error(
-                `\x1b[31m❌ Failed: ${syncOp.name} - ${errorMessage}\x1b[0m`,
-              )
+              log.error(`failed ${syncOp.name}: ${errorMessage}`)
               return {
                 name: syncOp.name,
                 status: 'failed',
@@ -254,20 +241,18 @@ async function run(): Promise<void> {
       // PHASE 3: Release operations - parallel within phase
       const enabledReleaseOps = releaseOperations.filter(op => op.enabled)
       if (enabledReleaseOps.length > 0) {
-        core.info('\x1b[90m📋 Phase 3: Release synchronization\x1b[0m')
+        log.debug('phase 3: releases')
         const releaseResults = await Promise.allSettled(
           enabledReleaseOps.map(async syncOp => {
             try {
-              core.info(`\x1b[90m➜ Starting: ${syncOp.name}\x1b[0m`)
+              log.debug(`starting ${syncOp.name}`)
               await syncOp.operation()
-              core.info(`\x1b[32m✓ Completed: ${syncOp.name}\x1b[0m`)
+              log.info(`completed ${syncOp.name}`)
               return { name: syncOp.name, status: 'success' }
             } catch (error) {
               const errorMessage =
                 error instanceof Error ? error.message : String(error)
-              core.error(
-                `\x1b[31m❌ Failed: ${syncOp.name} - ${errorMessage}\x1b[0m`,
-              )
+              log.error(`failed ${syncOp.name}: ${errorMessage}`)
               return {
                 name: syncOp.name,
                 status: 'failed',
@@ -300,39 +285,35 @@ async function run(): Promise<void> {
       const successful = results.filter(r => r.status === 'success')
       const failed = results.filter(r => r.status === 'failed')
 
-      core.info(
-        `\x1b[32m✓ Completed: ${successful.length} operations successful\x1b[0m`,
+      log.info(
+        `completed: ${successful.length}/${results.length} operations succeeded`,
       )
       if (failed.length > 0) {
-        core.warning(
-          `\x1b[33m⚠️ Failed: ${failed.length} operations failed\x1b[0m`,
-        )
+        log.warning(`${failed.length} operations failed`)
         // Don't fail the entire action if some operations fail, just warn
       }
 
-      core.info('\x1b[32m🎉 Sync completed successfully!\x1b[0m')
+      log.debug('all operations finished without errors')
     } else {
-      core.warning(
-        '\x1b[33m⚠️ Sync not performed: No sync operations are configured. At least one platform must have sync entities enabled.\x1b[0m',
-      )
+      log.warning('sync skipped: no sync entities enabled on either platform')
     }
 
-    core.info('\x1b[90m--------------------------------------------\x1b[0m')
-    core.info('\x1b[34m🏁 Repository Synchronization Finished\x1b[0m')
+    log.debug('sync run exited')
+    log.debug('repository sync finished')
   } catch (error) {
-    core.info('\x1b[90m--------------------------------------------\x1b[0m')
+    log.debug('sync run exited')
 
     if (error instanceof Error) {
-      core.setFailed(
-        `\x1b[31m❌ Sync Failed: ${error.message} ${error.stack} \x1b[0m`,
+      log.setFailed(
+        error.stack
+          ? `sync failed: ${error.message}\n${error.stack}`
+          : `sync failed: ${error.message}`,
       )
     } else {
-      core.setFailed(
-        '\x1b[31m❌ An unexpected error occurred during synchronization\x1b[0m',
-      )
+      log.setFailed('unexpected error during synchronization')
     }
 
-    core.info('\x1b[90m--------------------------------------------\x1b[0m')
+    log.debug('sync run exited')
   }
 }
 

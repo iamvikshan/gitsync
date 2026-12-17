@@ -1,4 +1,6 @@
-import * as core from '@actions/core'
+import { createLogger } from '../utils/logger'
+
+const log = createLogger('tags')
 import { GitHubClient } from '../structures/GitHub'
 import { GitLabClient } from '../structures/GitLab'
 
@@ -8,10 +10,10 @@ export async function syncTags(
 ) {
   try {
     const sourceTags = await source.syncTags()
-    core.info(`Fetched ${sourceTags.length} tags from source`)
+    log.debug(`fetched ${sourceTags.length} source tags`)
 
     const targetTags = await target.syncTags()
-    core.info(`Fetched ${targetTags.length} tags from target`)
+    log.debug(`fetched ${targetTags.length} target tags`)
 
     sourceTags.sort(
       (a, b) =>
@@ -27,17 +29,17 @@ export async function syncTags(
       )
     })
 
-    core.info(`Found ${tagsToSync.length} tags to sync`)
+    log.info(`plan: sync ${tagsToSync.length} tags`)
 
     for (const tag of tagsToSync) {
       try {
         const existingTag = targetTags.find(t => t.name === tag.name)
         if (existingTag) {
           await target.updateTag(tag)
-          core.info(`Updated tag ${tag.name}`)
+          log.info(`updated tag ${tag.name}`)
         } else {
           await target.createTag(tag)
-          core.info(`Created tag ${tag.name}`)
+          log.info(`created tag ${tag.name}`)
         }
       } catch (error) {
         const errorMessage =
@@ -48,18 +50,18 @@ export async function syncTags(
           errorMessage.includes('does not exist in') ||
           errorMessage.includes('Not Found')
         ) {
-          core.warning(
+          log.warning(
             `Skipping tag ${tag.name}: Commit ${tag.commitSha} does not exist in target repository. This is normal when repositories have different commit histories.`,
           )
         } else {
-          core.warning(`Failed to sync tag ${tag.name}: ${errorMessage}`)
+          log.warning(`Failed to sync tag ${tag.name}: ${errorMessage}`)
         }
       }
     }
 
     return tagsToSync
   } catch (error) {
-    core.error(
+    log.error(
       `Failed to sync tags: ${error instanceof Error ? error.message : String(error)}`,
     )
     return []

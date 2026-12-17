@@ -1,4 +1,6 @@
-import * as core from '@actions/core'
+import { createLogger } from '../utils/logger'
+
+const log = createLogger('config')
 import * as fs from 'fs'
 import * as yaml from 'js-yaml'
 import { ConfigSchema, Config } from '../../types'
@@ -49,121 +51,89 @@ function normalizeYamlArrays(obj: unknown): unknown {
 }
 
 export async function loadConfig(): Promise<Config> {
-  // Log the start of config loading with a colorful group
-  core.startGroup('🔍 Configuration Loading')
-  core.info('\x1b[34m🚀 Initializing configuration...\x1b[0m')
-
-  try {
-    const CONFIG_PATH = getActionInput('CONFIG_PATH', false)
-    const configPath = CONFIG_PATH || '.github/sync-config.yml'
-    const defaultConfig = getDefaultConfig()
-
-    // Log configuration path
-    if (CONFIG_PATH) {
-      core.info(
-        `\x1b[36m⚠️ Using custom configuration file: ${CONFIG_PATH}\x1b[0m`,
-      )
-    }
-
-    // If config file doesn't exist, use default configuration
-    if (!fs.existsSync(configPath)) {
-      core.info(
-        `\x1b[33m⚠️ ${ErrorCodes.EFS01}: Using default configuration.\x1b[0m`,
-      )
-      const validatedConfig = await validateConfig(defaultConfig)
-      logConfigDetails(validatedConfig)
-      core.endGroup()
-      return validatedConfig
-    }
-
-    const configContent = fs.readFileSync(configPath, 'utf8')
-
-    // If config file is empty or just whitespace
-    if (!configContent.trim()) {
-      throw new Error(`${ErrorCodes.ECFG02}: Empty configuration file.`)
-    }
-
-    let parsedConfig: Record<string, unknown>
-
+  return log.group('configuration loading', async () => {
     try {
-      parsedConfig = yaml.load(configContent) as Record<string, unknown>
-    } catch (yamlError) {
-      core.warning(
-        `${ErrorCodes.ECFG01}: YAML parsing error: ${(yamlError as Error).message}`,
-      )
-      // Try to fix common YAML syntax errors
-      const fixedContent = configContent
-        .replace(/:\s*([truefals]{4,})\s*$/gim, ': $1') // Fix missing quotes
-        .replace(/^\s*([^:]+?)\s*[=]\s*(.+)$/gm, '$1: $2') // Fix = instead of :
+      const CONFIG_PATH = getActionInput('CONFIG_PATH', false)
+      const configPath = CONFIG_PATH || '.github/sync-config.yml'
+      const defaultConfig = getDefaultConfig()
+
+      if (CONFIG_PATH) {
+        log.debug(`using custom config file: ${CONFIG_PATH}`)
+      }
+
+      if (!fs.existsSync(configPath)) {
+        log.warning(
+          `${ErrorCodes.EFS01}: config not found at ${configPath}, using defaults`,
+        )
+        const validatedConfig = await validateConfig(defaultConfig)
+        logConfigDetails(validatedConfig)
+        return validatedConfig
+      }
+
+      const configContent = fs.readFileSync(configPath, 'utf8')
+
+      if (!configContent.trim()) {
+        throw new Error(`${ErrorCodes.ECFG02}: Empty configuration file.`)
+      }
+
+      let parsedConfig: Record<string, unknown>
 
       try {
-        parsedConfig = yaml.load(fixedContent) as Record<string, unknown>
-        core.info('⚠️ Fixed YAML syntax errors automatically')
-      } catch {
-        throw yamlError // If still can't parse, throw original error
-      }
-    }
-
-    // Post-process the parsed config to handle YAML array parsing issues
-    const normalized = normalizeYamlArrays(parsedConfig)
-
-    // If parsed config is null or empty
-    if (
-      !normalized ||
-      typeof normalized !== 'object' ||
-      Array.isArray(normalized) ||
-      Object.keys(normalized).length === 0
-    ) {
-      throw new Error(`${ErrorCodes.ECFG02}: Empty or invalid configuration.`)
-    }
-    parsedConfig = normalized as Record<string, unknown>
-
-    // Process the config, converting boolean-like fields
-    const reasonedConfig = processConfig(parsedConfig)
-
-    try {
-      // Merge user config with defaults
-      const mergedConfig = mergeWithDefaults(reasonedConfig, defaultConfig)
-
-      // Validate the merged config
-      const config = ConfigSchema.parse(mergedConfig)
-
-      // Validate and augment tokens
-      const validatedConfig = await validateConfig(config)
-
-      // Log configuration details (with tokens hidden)
-      logConfigDetails(validatedConfig)
-
-      core.info('\x1b[32m✓ Configuration loaded successfully!\x1b[0m')
-      core.endGroup()
-      return validatedConfig
-    } catch (error) {
-      if (error instanceof ZodError) {
-        // Handle Zod validation errors
-        const errorMessages = error.issues
-          .map(err => `${err.path.join('.')}: ${err.message}`)
-          .join('\n')
-
-        core.setFailed(
-          `\x1b[31m❌ Config validation failed:\x1b[0m\n${errorMessages}`,
+        parsedConfig = yaml.load(configContent) as Record<string, unknown>
+      } catch (yamlError) {
+        log.warning(
+          `${ErrorCodes.ECFG01}: yaml parsing error: ${(yamlError as Error).message}`,
         )
-        core.endGroup()
+        const fixedContent = configContent
+          .replace(/:\s*([truefals]{4,})\s*$/gim, ': $1')
+          .replace(/^\s*([^:]+?)\s*[=]\s*(.+)$/gm, '$1: $2')
+
+        try {
+          parsedConfig = yaml.load(fixedContent) as Record<string, unknown>
+          log.warning('auto-repaired yaml syntax errors')
+        } catch {
+          throw yamlError
+        }
+      }
+
+      const normalized = normalizeYamlArrays(parsedConfig)
+
+      if (
+        !normalized ||
+        typeof normalized !== 'object' ||
+        Array.isArray(normalized) ||
+        Object.keys(normalized).length === 0
+      ) {
+        throw new Error(`${ErrorCodes.ECFG02}: Empty or invalid configuration.`)
+      }
+      parsedConfig = normalized as Record<string, unknown>
+
+      const reasonedConfig = processConfig(parsedConfig)
+
+      try {
+        const mergedConfig = mergeWithDefaults(reasonedConfig, defaultConfig)
+        const config = ConfigSchema.parse(mergedConfig)
+        const validatedConfig = await validateConfig(config)
+        logConfigDetails(validatedConfig)
+        log.info(`loaded config from ${configPath}`)
+        return validatedConfig
+      } catch (error) {
+        if (error instanceof ZodError) {
+          const errorMessages = error.issues
+            .map(err => `${err.path.join('.')}: ${err.message}`)
+            .join('\n')
+          log.setFailed(`config validation failed:\n${errorMessages}`)
+          throw error
+        }
         throw error
       }
-      core.endGroup()
+    } catch (error) {
+      if (error instanceof Error) {
+        log.setFailed(`failed to load config: ${error.message}`)
+      } else {
+        log.setFailed('unexpected error loading config')
+      }
       throw error
     }
-  } catch (error) {
-    if (error instanceof Error) {
-      core.setFailed(
-        `\x1b[31m❌ Failed to load config: ${error.message}\x1b[0m`,
-      )
-      core.endGroup()
-    } else {
-      core.setFailed('\x1b[31m❌ Unexpected error loading config.\x1b[0m')
-      core.endGroup()
-    }
-    core.endGroup()
-    throw error
-  }
+  })
 }

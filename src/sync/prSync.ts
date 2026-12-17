@@ -1,4 +1,7 @@
 import * as core from '@actions/core'
+import { createLogger } from '../utils/logger'
+
+const log = createLogger('prs')
 import { GitHubClient } from '../structures/GitHub'
 import { GitLabClient } from '../structures/GitLab'
 import { Comment, PullRequest } from '../../types'
@@ -128,7 +131,7 @@ function logSyncPlan(
   const totalActions = toCreate + toUpdate + toClose
 
   if (totalActions === 0) {
-    core.info('All pull requests are already in sync')
+    log.info('already in sync')
     return
   }
 
@@ -137,7 +140,7 @@ function logSyncPlan(
   if (toUpdate > 0) actions.push(`Update ${toUpdate} PRs`)
   if (toClose > 0) actions.push(`Close ${toClose} PRs`)
 
-  core.info(`Pull Request Sync Plan: ${actions.join(', ')}`)
+  log.info(`plan: ${actions.join(', ').toLowerCase()}`)
 }
 
 export async function syncPullRequests(
@@ -198,7 +201,7 @@ export async function syncPullRequests(
       return sourcePRs
     }
 
-    core.startGroup('Pull Request Operations')
+    core.startGroup('[prs] operations')
 
     const ambiguousTargetPRIds = collectAmbiguousSyncMetaIds(
       targetPRs.map(target => target.description),
@@ -225,12 +228,12 @@ export async function syncPullRequests(
             (!parseSyncMeta(sourcePR.description) &&
               hasAnySyncMeta(sourcePR.description, 'pr'))
           ) {
-            core.debug(
+            log.debug(
               `Skipping PR "${sourcePR.title}" due to ambiguous duplicate sync metadata`,
             )
             continue
           }
-          core.info(`Creating PR: ${sourcePR.title} (${sourcePR.state})`)
+          log.info(`creating pr "${sourcePR.title}" (${sourcePR.state})`)
           const prToCreate: PullRequest = {
             ...sourcePR,
             description: buildSyncedPRDescription(sourcePR, sourcePlatform),
@@ -257,36 +260,34 @@ export async function syncPullRequests(
         } else {
           try {
             if (targetPR.state === 'merged') {
-              core.debug(
+              log.debug(
                 `Skipping PR update for merged target PR #${targetPR.number}: ${sourcePR.title}`,
               )
             } else if (
               sourcePR.state === 'merged' &&
               targetPR.state === 'open'
             ) {
-              core.info(
-                `Closing target PR (source was merged): ${sourcePR.title} (open -> closed)`,
-              )
+              log.info(`closing target pr "${sourcePR.title}" (source merged)`)
               await target.closePullRequest(targetPR.number!)
             } else if (
               sourcePR.state === 'closed' &&
               targetPR.state === 'open'
             ) {
-              core.info(`Closing PR: ${sourcePR.title} (open -> closed)`)
+              log.info(`closing pr "${sourcePR.title}" (open -> closed)`)
               await target.closePullRequest(targetPR.number!)
             } else if (needsUpdate(sourcePR, targetPR)) {
               const reason = getUpdateReason(sourcePR, targetPR)
-              core.info(`Updating PR: ${sourcePR.title} - ${reason}`)
+              log.info(`updating pr "${sourcePR.title}": ${reason}`)
               const prToUpdate: PullRequest = {
                 ...sourcePR,
                 description: buildSyncedPRDescription(sourcePR, sourcePlatform),
               }
               await target.updatePullRequest(targetPR.number!, prToUpdate)
             } else {
-              core.debug(`Skipping PR: ${sourcePR.title} - already in sync`)
+              log.debug(`Skipping PR: ${sourcePR.title} - already in sync`)
             }
           } catch (mutationError) {
-            core.warning(
+            log.warning(
               `Failed to update target PR #${targetPR.number ?? 'unknown'} ("${sourcePR.title}"): ${
                 mutationError instanceof Error
                   ? mutationError.message
@@ -305,7 +306,7 @@ export async function syncPullRequests(
           }
         }
       } catch (prError) {
-        core.warning(
+        log.warning(
           `Failed to process PR "${sourcePR.title}": ${
             prError instanceof Error ? prError.message : String(prError)
           }`,
@@ -316,7 +317,7 @@ export async function syncPullRequests(
     core.endGroup()
     return sourcePRs
   } catch (error) {
-    core.error(
+    log.error(
       `Failed to sync pull requests: ${error instanceof Error ? error.message : String(error)}`,
     )
     throw error
@@ -485,7 +486,7 @@ export async function syncPRCommentsOnly(
     }
   }
 
-  core.startGroup('Pull Request Comment-Only Operations')
+  core.startGroup('[prs] comment-only operations')
   try {
     for (const sourcePR of sourcePRs) {
       try {
@@ -495,13 +496,13 @@ export async function syncPRCommentsOnly(
 
         const targetNumber = uniqueTargetBySource.get(sourcePR)
         if (targetNumber === undefined) {
-          core.debug(`Skipping comments for unmatched PR "${sourcePR.title}"`)
+          log.debug(`Skipping comments for unmatched PR "${sourcePR.title}"`)
           continue
         }
 
         await syncPRComments(source, target, sourcePR, targetNumber)
       } catch (error) {
-        core.warning(
+        log.warning(
           `Failed to sync comments for PR "${sourcePR.title}": ${
             error instanceof Error ? error.message : String(error)
           }`,
@@ -685,7 +686,7 @@ export async function syncPRComments(
             existingComment.id,
             formattedComment,
           )
-          core.debug(
+          log.debug(
             `Updated comment #${existingComment.id} on target PR #${targetPRNumber}`,
           )
         }
@@ -700,13 +701,13 @@ export async function syncPRComments(
           continue
         }
         await createTargetPRComment(target, targetPRNumber, formattedComment)
-        core.debug(
+        log.debug(
           `Created comment by @${sourceComment.author} on target PR #${targetPRNumber}`,
         )
       }
     }
   } catch (error) {
-    core.warning(
+    log.warning(
       `Failed to sync comments for PR "${sourcePR.title}": ${
         error instanceof Error ? error.message : String(error)
       }`,

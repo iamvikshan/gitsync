@@ -1,5 +1,7 @@
 // src/utils/reason.ts
-import * as core from '@actions/core'
+import { createLogger } from '../utils/logger'
+
+const log = createLogger('config')
 
 function containsAllLetters(input: string, target: string): boolean {
   const inputChars = new Set(input.toLowerCase())
@@ -78,7 +80,7 @@ export function processConfig(
       if (isExpectedBoolean) {
         const reasoned = reasonBoolean(value)
         if (reasoned.suggestion) {
-          core.info(`📝 ${reasoned.suggestion}`)
+          log.debug(reasoned.suggestion)
         }
         processed[key] = reasoned.value
       } else {

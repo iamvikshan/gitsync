@@ -1,4 +1,6 @@
-import * as core from '@actions/core'
+import { createLogger } from '../utils/logger'
+
+const log = createLogger('issues')
 import { IssueSchema } from '@gitbeaker/rest'
 import { Repository, Config, Issue, Comment } from '../../types'
 import { LabelHelper } from '@/src/utils/labelsUtils'
@@ -62,7 +64,7 @@ export class IssueHelper {
 
     try {
       const octokit = this.client as InstanceType<typeof GitHub>
-      core.info('\x1b[36m❗ Fetching GitHub Issues...\x1b[0m')
+      log.debug('fetching GitHub issues')
 
       const issues = await octokit.paginate(octokit.rest.issues.listForRepo, {
         ...this.repo,
@@ -99,13 +101,11 @@ export class IssueHelper {
         },
       )
 
-      core.info(
-        `\x1b[32m✓ Issues Fetched: ${processedIssues.length} total issues\x1b[0m`,
-      )
+      log.debug(`fetched ${processedIssues.length} GitHub issues`)
       return processedIssues
     } catch (error) {
-      core.warning(
-        `\x1b[31m❌ Failed to Fetch GitHub Issues: ${error instanceof Error ? error.message : String(error)}\x1b[0m`,
+      log.warning(
+        `failed to fetch GitHub issues: ${error instanceof Error ? error.message : String(error)}`,
       )
       if (options?.strict) {
         throw error
@@ -124,7 +124,7 @@ export class IssueHelper {
 
     try {
       const gitlab = this.client as Gitlab
-      core.info('\x1b[36m❗ Fetching GitLab Issues...\x1b[0m')
+      log.debug('fetching GitLab issues')
       const projectId = await this.getProjectId!()
 
       const issues = await gitlab.Issues.all({
@@ -166,13 +166,11 @@ export class IssueHelper {
         }),
       )
 
-      core.info(
-        `\x1b[32m✓ Issues Fetched: ${processedIssues.length} total issues\x1b[0m`,
-      )
+      log.debug(`fetched ${processedIssues.length} GitLab issues`)
       return processedIssues
     } catch (error) {
-      core.warning(
-        `\x1b[31m❌ Failed to Fetch GitLab Issues: ${error instanceof Error ? error.message : String(error)}\x1b[0m`,
+      log.warning(
+        `failed to fetch GitLab issues: ${error instanceof Error ? error.message : String(error)}`,
       )
       if (options?.strict) {
         throw error
@@ -238,7 +236,7 @@ export class IssueHelper {
     try {
       return await this.fetchGitHubIssueCommentsStrict(issueNumber)
     } catch (error) {
-      core.warning(
+      log.warning(
         `Failed to fetch comments for issue #${issueNumber}: ${error instanceof Error ? error.message : String(error)}`,
       )
       return []
@@ -250,8 +248,8 @@ export class IssueHelper {
       try {
         return await this.getRepoUrl()
       } catch (urlError) {
-        core.warning(
-          `Failed to resolve GitLab repository URL for issue comments: ${
+        log.warning(
+          `failed to resolve GitLab repository URL for issue comments: ${
             urlError instanceof Error ? urlError.message : String(urlError)
           }`,
         )
@@ -310,7 +308,7 @@ export class IssueHelper {
         preResolvedRepoUrl,
       )
     } catch (error) {
-      core.warning(
+      log.warning(
         `Failed to fetch comments for issue #${issueIid}: ${error instanceof Error ? error.message : String(error)}`,
       )
       return []

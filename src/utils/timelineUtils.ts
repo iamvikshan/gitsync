@@ -1,5 +1,7 @@
 // src/utils/timelineUtils.ts
-import * as core from '@actions/core'
+import { createLogger } from './logger'
+
+const log = createLogger('timeline')
 import * as exec from '@actions/exec'
 import * as fs from 'fs'
 import * as path from 'path'
@@ -87,7 +89,7 @@ export class TimelineManager {
 
       return exitCode === 0 ? mergeBase : null
     } catch (error) {
-      core.warning(`Failed to find merge base: ${error}`)
+      log.warning(`Failed to find merge base: ${error}`)
       return null
     }
   }
@@ -135,7 +137,7 @@ export class TimelineManager {
         targetUniqueCommits,
       }
     } catch (error) {
-      core.warning(`Failed to analyze timeline divergence: ${error}`)
+      log.warning(`Failed to analyze timeline divergence: ${error}`)
       return {
         hasCommonHistory: false,
         sourceUniqueCommits: [],
@@ -234,9 +236,7 @@ export class TimelineManager {
         }
       } else {
         // Handle merge conflicts with a simple strategy
-        core.info(
-          '🔀 Merge conflicts detected, attempting automatic resolution...',
-        )
+        log.debug('merge conflicts detected, attempting automatic resolution')
 
         // Accept both changes for most conflicts
         await exec.exec('git', ['checkout', '--theirs', '.'], {
@@ -284,8 +284,8 @@ export class TimelineManager {
     branchName = 'main',
   ): Promise<string | null> {
     try {
-      core.info(
-        `🔍 Searching for equivalent commit: ${sourceCommit.message.substring(0, 50)}...`,
+      log.debug(
+        `searching for equivalent commit: ${sourceCommit.message.substring(0, 50)}`,
       )
 
       // Get recent commits from target repository (last 100 commits)
@@ -296,14 +296,14 @@ export class TimelineManager {
       )
 
       if (targetCommits.length === 0) {
-        core.debug('No commits found in target repository')
+        log.debug('No commits found in target repository')
         return null
       }
 
       // Strategy 1: Exact message and author match
       const exactMatch = await this.findExactMatch(sourceCommit, targetCommits)
       if (exactMatch) {
-        core.info(`✅ Found exact match: ${exactMatch}`)
+        log.debug(`found exact match: ${exactMatch}`)
         return exactMatch
       }
 
@@ -313,7 +313,7 @@ export class TimelineManager {
         targetCommits,
       )
       if (similarMatch) {
-        core.info(`✅ Found similar match: ${similarMatch}`)
+        log.debug(`found similar match: ${similarMatch}`)
         return similarMatch
       }
 
@@ -324,7 +324,7 @@ export class TimelineManager {
         targetClient,
       )
       if (treeMatch) {
-        core.info(`✅ Found tree content match: ${treeMatch}`)
+        log.debug(`found tree content match: ${treeMatch}`)
         return treeMatch
       }
 
@@ -335,14 +335,14 @@ export class TimelineManager {
         targetClient,
       )
       if (semanticMatch) {
-        core.info(`✅ Found semantic match: ${semanticMatch}`)
+        log.debug(`found semantic match: ${semanticMatch}`)
         return semanticMatch
       }
 
-      core.debug(`No equivalent commit found for: ${sourceCommit.message}`)
+      log.debug(`No equivalent commit found for: ${sourceCommit.message}`)
       return null
     } catch (error) {
-      core.warning(`Failed to find equivalent commit: ${error}`)
+      log.warning(`Failed to find equivalent commit: ${error}`)
       return null
     }
   }
@@ -424,7 +424,7 @@ export class TimelineManager {
 
       return null
     } catch (error) {
-      core.debug(`Tree comparison failed: ${error}`)
+      log.debug(`Tree comparison failed: ${error}`)
       return null
     }
   }
@@ -460,7 +460,7 @@ export class TimelineManager {
 
       return null
     } catch (error) {
-      core.debug(`Semantic analysis failed: ${error}`)
+      log.debug(`Semantic analysis failed: ${error}`)
       return null
     }
   }
@@ -494,7 +494,7 @@ export class TimelineManager {
         }))
       }
     } catch (error) {
-      core.debug(`Failed to get recent commits: ${error}`)
+      log.debug(`Failed to get recent commits: ${error}`)
       return []
     }
   }
@@ -556,7 +556,7 @@ export class TimelineManager {
       // Consider it a tree match if message similarity > 90% and time is close
       return messageSimilarity > 0.9 && timeProximity
     } catch (error) {
-      core.debug(`Tree comparison error: ${error}`)
+      log.debug(`Tree comparison error: ${error}`)
       return false
     }
   }
@@ -648,7 +648,7 @@ export class TimelineManager {
         ((messageSimilarity > 0.7 && sameAuthor) || messageSimilarity > 0.85)
       )
     } catch (error) {
-      core.debug(`Commit changes comparison error: ${error}`)
+      log.debug(`Commit changes comparison error: ${error}`)
       return false
     }
   }
@@ -725,7 +725,7 @@ export class TimelineManager {
         fs.rmSync(this.tmpDir, { recursive: true, force: true })
       }
     } catch (error) {
-      core.warning(`Failed to cleanup temp directory: ${error}`)
+      log.warning(`Failed to cleanup temp directory: ${error}`)
     }
   }
 

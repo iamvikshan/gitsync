@@ -1,5 +1,7 @@
 import { Repository } from '../../types'
-import * as core from '@actions/core'
+import { createLogger } from '../utils/logger'
+
+const log = createLogger('repo')
 import { GitHub } from '@actions/github/lib/utils'
 import { Gitlab } from '@gitbeaker/core'
 
@@ -38,8 +40,8 @@ export class RepoHelper {
   private async createGitHubRepository(): Promise<boolean> {
     try {
       const octokit = this.client as InstanceType<typeof GitHub>
-      core.info(
-        `⚠️ Repository ${this.repo.owner}/${this.repo.repo} not found. Creating it...`,
+      log.info(
+        `GitHub repository ${this.repo.owner}/${this.repo.repo} not found, creating it`,
       )
 
       const isOrg = await this.isGitHubOrganizationRepo()
@@ -64,9 +66,7 @@ export class RepoHelper {
         await octokit.rest.repos.createForAuthenticatedUser(repoConfig)
       }
 
-      core.info(
-        `✓ Repository ${this.repo.owner}/${this.repo.repo} created successfully`,
-      )
+      log.info(`created GitHub repository ${this.repo.owner}/${this.repo.repo}`)
       return true
     } catch (error: unknown) {
       const err = error as { status?: number; message?: string }
@@ -102,7 +102,7 @@ export class RepoHelper {
       if ((error as { status?: number })?.status === 404) {
         return false
       }
-      core.debug(
+      log.debug(
         `Could not determine if ${this.repo.owner} is an organization, assuming personal repository`,
       )
       return false
@@ -132,8 +132,8 @@ export class RepoHelper {
   private async createGitLabProject(): Promise<number> {
     try {
       const gitlab = this.client as Gitlab
-      core.info(
-        `⚠️ Project ${this.repo.owner}/${this.repo.repo} not found. Creating it...`,
+      log.info(
+        `GitLab project ${this.repo.owner}/${this.repo.repo} not found, creating it`,
       )
 
       const namespaceInfo = await this.findGitLabNamespace()
@@ -161,9 +161,7 @@ export class RepoHelper {
         throw new Error('Failed to get project ID from created project')
       }
 
-      core.info(
-        `✓ Project ${this.repo.owner}/${this.repo.repo} created successfully with force push enabled`,
-      )
+      log.info(`created GitLab project ${this.repo.owner}/${this.repo.repo}`)
       return createdProject.id
     } catch (error: unknown) {
       const err = error as { response?: { status?: number }; message?: string }
@@ -220,21 +218,21 @@ export class RepoHelper {
       try {
         const group = await gitlab.Groups.show(configuredOwner)
         if (group?.id) {
-          core.info(
-            `Found group namespace: ${configuredOwner} (ID: ${group.id})`,
+          log.debug(
+            `found group namespace: ${configuredOwner} (ID: ${group.id})`,
           )
           return { id: group.id, type: 'group' }
         }
       } catch (error) {
         if (!this.isNotFoundError(error)) {
-          core.warning(
-            `Group lookup for ${configuredOwner} failed with non-404 error (${
+          log.warning(
+            `group lookup for ${configuredOwner} failed with non-404 error (${
               error instanceof Error ? error.message : String(error)
             }), using default namespace`,
           )
           return undefined
         }
-        core.debug(
+        log.debug(
           `${configuredOwner} is not a group, checking personal namespace: ${error}`,
         )
       }
@@ -247,7 +245,7 @@ export class RepoHelper {
       try {
         currentUser = await gitlab.Users.showCurrentUser()
       } catch (error) {
-        core.debug(`Could not get current user: ${error}`)
+        log.debug(`Could not get current user: ${error}`)
       }
 
       if (currentUser?.username) {
@@ -255,7 +253,7 @@ export class RepoHelper {
           currentUser.username.trim().toLowerCase() ===
           configuredOwner.toLowerCase()
         ) {
-          core.info(`Using personal namespace for user: ${configuredOwner}`)
+          log.debug(`using personal namespace for user ${configuredOwner}`)
           return undefined
         }
 
@@ -268,7 +266,7 @@ export class RepoHelper {
         )
       }
 
-      core.warning(
+      log.warning(
         `Could not determine namespace for ${this.repo.owner}, using default namespace`,
       )
       return undefined
@@ -279,7 +277,7 @@ export class RepoHelper {
       ) {
         throw error
       }
-      core.warning(
+      log.warning(
         `Error during namespace resolution for ${this.repo.owner}: ${
           error instanceof Error ? error.message : 'Unknown error'
         }, using default namespace`,
