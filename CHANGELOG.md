@@ -2,6 +2,47 @@
 
 All notable changes to this project will be documented in this file.
 
+
+# [v1.1.4](https://github.com/[secure]/gitsync/compare/v1.1.3...v1.1.4) (2026-12-17)
+
+
+
+## [1.1.4](https://github.com/[secure]/gitsync/compare/v1.1.3...v1.1.4) (2026-12-17)
+
+### Bug Fixes
+
+* **deps:** update dependency js-yaml to ^5.4.1 ([#51](https://github.com/[secure]/gitsync/issues/51)) ([9017091](https://github.com/[secure]/gitsync/commit/9017091423d16f3935e4476e46dc6b8ee0e01298))
+* **deps:** update dependency js-yaml to ^5.4.2 ([#63](https://github.com/[secure]/gitsync/issues/63)) ([ca8f51d](https://github.com/[secure]/gitsync/commit/ca8f51dbc2a10bf259ad29629c0b4473e3d8a1db))
+* **deps:** update dependency js-yaml to ^5.4.3 ([#77](https://github.com/[secure]/gitsync/issues/77)) ([fdf54fa](https://github.com/[secure]/gitsync/commit/fdf54fa363a128bb3ed6de81d33e1123f776c3df))
+* **deps:** update dependency js-yaml to ^5.5.0 ([#85](https://github.com/[secure]/gitsync/issues/85)) ([dd3865d](https://github.com/[secure]/gitsync/commit/dd3865d44861969861bfd7e129d697da06160720))
+* **deps:** update dependency js-yaml to ^5.5.1 ([#101](https://github.com/[secure]/gitsync/issues/101)) ([ed58ba5](https://github.com/[secure]/gitsync/commit/ed58ba534b7a95d128e3e8501e263e62bf6030cb))
+* **deps:** update dependency js-yaml to ^5.6.0 ([#103](https://github.com/[secure]/gitsync/issues/103)) ([7d0fd4e](https://github.com/[secure]/gitsync/commit/7d0fd4ef4357a279a309b75a80a0fb1a3ebff92e))
+* **deps:** update dependency zod to ^4.5.2 ([#52](https://github.com/[secure]/gitsync/issues/52)) ([1067df5](https://github.com/[secure]/gitsync/commit/1067df523314727e3cc13f5745f53d74a2585cc3))
+* **deps:** update dependency zod to ^4.5.4 ([#53](https://github.com/[secure]/gitsync/issues/53)) ([b34f91e](https://github.com/[secure]/gitsync/commit/b34f91e205d71739fa8fed73ce54ec1ff3fb39a0))
+* **deps:** update dependency zod to ^4.6.2 ([#62](https://github.com/[secure]/gitsync/issues/62)) ([3df3976](https://github.com/[secure]/gitsync/commit/3df3976964af4506282fb8db9d881527c91162f3))
+* **deps:** update dependency zod to ^4.6.4 ([#64](https://github.com/[secure]/gitsync/issues/64)) ([87c6620](https://github.com/[secure]/gitsync/commit/87c66200128e8a0e5d28ae20d85294ca67ff7c9d))
+* **deps:** update dependency zod to ^4.6.5 ([#65](https://github.com/[secure]/gitsync/issues/65)) ([4fddf84](https://github.com/[secure]/gitsync/commit/4fddf8472ecf31042320b198247710bd98222e32))
+* **deps:** update dependency zod to ^4.6.6 ([#81](https://github.com/[secure]/gitsync/issues/81)) ([e642f41](https://github.com/[secure]/gitsync/commit/e642f41fa77a237a829b3503bf397d26b2f678b8))
+* **deps:** update dependency zod to ^4.6.7 ([#83](https://github.com/[secure]/gitsync/issues/83)) ([fbd6576](https://github.com/[secure]/gitsync/commit/fbd65761b2a84ba0524427920a942df33485ebb7))
+
+# [v1.1.3](https://github.com/[secure]/gitsync/compare/v1.1.2...v1.1.3) (2026-08-18)
+
+
+
+## [1.1.3](https://github.com/[secure]/gitsync/compare/v1.1.2...v1.1.3) (2026-08-18)
+
+# [v1.1.2](https://github.com/[secure]/gitsync/compare/v1.1.1...v1.1.2) (2026-08-05)
+
+
+
+## [1.1.2](https://github.com/[secure]/gitsync/compare/v1.1.1...v1.1.2) (2026-08-05)
+
+# [v1.1.1](https://github.com/[secure]/gitsync/compare/v1.1.0...v1.1.1) (2026-07-29)
+
+
+
+## [1.1.1](https://github.com/[secure]/gitsync/compare/v1.1.0...v1.1.1) (2026-07-29)
+
 # [v1.1.0](https://github.com/iamvikshan/gitsync/compare/v1.0.1...v1.1.0) (2026-05-10)
 
 ## [1.1.0](https://github.com/iamvikshan/gitsync/compare/v1.0.1...v1.1.0) (2026-05-10)
