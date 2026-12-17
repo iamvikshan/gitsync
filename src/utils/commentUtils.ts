@@ -2,7 +2,12 @@
 import { Comment, Config } from '../../types'
 import { GitHubClient } from '../structures/GitHub'
 import { GitLabClient } from '../structures/GitLab'
-import { formatSyncMeta, parseSyncMeta, SyncPlatform } from './syncMetadata'
+import {
+  formatSyncMeta,
+  maskMarkdownCode,
+  parseSyncMeta,
+  SyncPlatform,
+} from './syncMetadata'
 
 export interface CommentSyncOptions {
   enabled: boolean
@@ -184,15 +189,17 @@ export class CommentFormatter {
       return true
     }
 
+    const masked = maskMarkdownCode(commentBody)
+
     // Anchored legacy markers for comments created by earlier gitsync versions
     return (
-      /^\*\*(?:💬 )?Comment by @[^*\n]+ on (?:GitHub|GitLab)\*\*/.test(
-        commentBody,
+      /^\*\*(?:\u{1F4AC} )?Comment by @[^*\n]+ on (?:GitHub|GitLab)\*\*/u.test(
+        masked,
       ) ||
-      /\*Synced from (?:GitHub|GitLab) on \d{4}-\d{2}-\d{2}\*/.test(
-        commentBody,
+      /^[ \t]*\*Synced from (?:GitHub|GitLab) on \d{4}-\d{2}-\d{2}\*[ \t]*$/m.test(
+        masked,
       ) ||
-      /^\*\*@[^*\n]+\*\* \((?:GitHub|GitLab)\): /.test(commentBody)
+      /^\*\*@[^*\n]+\*\* \((?:GitHub|GitLab)\): /.test(masked)
     )
   }
 
@@ -207,8 +214,13 @@ export class CommentFormatter {
       return meta.id
     }
 
+    if (!this.isCommentSynced(commentBody)) {
+      return null
+    }
+
     // Legacy fallback when synced comments only carried a source URL
-    const match = commentBody.match(/issuecomment-(\d+)|note_(\d+)/)
+    const masked = maskMarkdownCode(commentBody)
+    const match = masked.match(/issuecomment-(\d+)|note_(\d+)/)
     if (match) {
       return Number.parseInt(match[1] || match[2]!, 10)
     }
