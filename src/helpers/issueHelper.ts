@@ -30,21 +30,23 @@ export class IssueHelper {
   }
 
   private isIssueCommentSyncActive(): boolean {
-    return Boolean(
-      this.config.github.sync?.issues.comments?.enabled ||
-      this.config.gitlab.sync?.issues.comments?.enabled,
-    )
+    if (this.platform === 'github') {
+      return Boolean(this.config.github.sync?.issues.comments?.enabled)
+    }
+    return Boolean(this.config.gitlab.sync?.issues.comments?.enabled)
   }
 
-  async syncIssues(): Promise<Issue[]> {
+  async syncIssues(options?: { includeComments?: boolean }): Promise<Issue[]> {
     if (this.platform === 'github') {
-      return this.syncGitHubIssues()
+      return this.syncGitHubIssues(options)
     } else {
-      return this.syncGitLabIssues()
+      return this.syncGitLabIssues(options)
     }
   }
 
-  private async syncGitHubIssues(): Promise<Issue[]> {
+  private async syncGitHubIssues(options?: {
+    includeComments?: boolean
+  }): Promise<Issue[]> {
     if (!this.isIssueSyncActive()) {
       return []
     }
@@ -59,7 +61,8 @@ export class IssueHelper {
         per_page: 100,
       })
 
-      const shouldFetchComments = this.isIssueCommentSyncActive()
+      const shouldFetchComments =
+        options?.includeComments ?? this.isIssueCommentSyncActive()
 
       const processedIssues: Issue[] = await Promise.all(
         issues
@@ -98,7 +101,9 @@ export class IssueHelper {
     }
   }
 
-  private async syncGitLabIssues(): Promise<Issue[]> {
+  private async syncGitLabIssues(options?: {
+    includeComments?: boolean
+  }): Promise<Issue[]> {
     if (!this.isIssueSyncActive()) {
       return []
     }
@@ -112,14 +117,24 @@ export class IssueHelper {
         projectId: projectId,
       })
 
-      const shouldFetchComments = this.isIssueCommentSyncActive()
+      const shouldFetchComments =
+        options?.includeComments ?? this.isIssueCommentSyncActive()
+
+      let resolvedRepoUrl: string | null = null
+      if (shouldFetchComments && issues.length > 0) {
+        resolvedRepoUrl = await this.resolveGitLabRepoUrlOnce()
+      }
 
       const processedIssues = await Promise.all(
         issues.map(async (issue: IssueSchema) => {
           let comments: Comment[] = []
 
           if (shouldFetchComments) {
-            comments = await this.fetchGitLabIssueComments(projectId, issue.iid)
+            comments = await this.fetchGitLabIssueComments(
+              projectId,
+              issue.iid,
+              resolvedRepoUrl,
+            )
           }
 
           return {
@@ -188,30 +203,40 @@ export class IssueHelper {
     }
   }
 
+  private async resolveGitLabRepoUrlOnce(): Promise<string | null> {
+    if (this.getRepoUrl) {
+      try {
+        return await this.getRepoUrl()
+      } catch (urlError) {
+        core.warning(
+          `Failed to resolve GitLab repository URL for issue comments: ${
+            urlError instanceof Error ? urlError.message : String(urlError)
+          }`,
+        )
+        return null
+      }
+    }
+    if (this.config.gitlab.owner && this.config.gitlab.repo) {
+      const fallbackHost = (
+        this.config.gitlab.host || 'https://gitlab.com'
+      ).replace(/\/+$/, '')
+      return `${fallbackHost}/${this.config.gitlab.owner}/${this.config.gitlab.repo}`
+    }
+    return null
+  }
+
   private async fetchGitLabIssueComments(
     projectId: number,
     issueIid: number,
+    preResolvedRepoUrl?: string | null,
   ): Promise<Comment[]> {
     try {
       const gitlab = this.client as Gitlab
       const notes = await gitlab.IssueNotes.all(projectId, issueIid)
-      let repoUrl: string | undefined
-      if (this.getRepoUrl) {
-        try {
-          repoUrl = await this.getRepoUrl()
-        } catch (urlError) {
-          core.warning(
-            `Failed to resolve GitLab repository URL for issue #${issueIid} comments: ${
-              urlError instanceof Error ? urlError.message : String(urlError)
-            }`,
-          )
-        }
-      } else if (this.config.gitlab.owner && this.config.gitlab.repo) {
-        const fallbackHost = (
-          this.config.gitlab.host || 'https://gitlab.com'
-        ).replace(/\/+$/, '')
-        repoUrl = `${fallbackHost}/${this.config.gitlab.owner}/${this.config.gitlab.repo}`
-      }
+      const repoUrl =
+        preResolvedRepoUrl !== undefined
+          ? preResolvedRepoUrl || undefined
+          : (await this.resolveGitLabRepoUrlOnce()) || undefined
 
       return notes
         .filter(note => !note.system)

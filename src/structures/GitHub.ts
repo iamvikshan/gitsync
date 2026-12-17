@@ -160,8 +160,10 @@ export class GitHubClient implements IClient {
     }
   }
 
-  async syncPullRequests(): Promise<PullRequest[]> {
-    return this.pullRequest.syncPullRequests()
+  async syncPullRequests(options?: {
+    includeComments?: boolean
+  }): Promise<PullRequest[]> {
+    return this.pullRequest.syncPullRequests(options)
   }
 
   async createPullRequest(pr: PullRequest): Promise<void> {
@@ -177,8 +179,8 @@ export class GitHubClient implements IClient {
   }
 
   // sync issues
-  async syncIssues(): Promise<Issue[]> {
-    return this.issue.syncIssues()
+  async syncIssues(options?: { includeComments?: boolean }): Promise<Issue[]> {
+    return this.issue.syncIssues(options)
   }
 
   async createIssue(issue: Issue): Promise<void> {

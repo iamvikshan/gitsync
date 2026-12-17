@@ -4,6 +4,13 @@ import * as path from 'path'
 import * as fs from 'fs'
 import { Repository, Config, Branch, BranchFilterOptions } from '../../types'
 import { globToRegex } from '@src/utils/repoUtils'
+import {
+  formatGitLabHost,
+  buildGitLabRemoteUrl,
+  buildGitHubRemoteUrl,
+  buildGitAuthArgs,
+  execGitSilent,
+} from '@src/utils/gitAuth'
 import { GitHub } from '@actions/github/lib/utils'
 import { Gitlab } from '@gitbeaker/core'
 
@@ -23,24 +30,11 @@ export class BranchHelper {
   ) {}
 
   private formatGitLabHost(): string {
-    let host = (this.config.gitlab.host || 'https://gitlab.com').replace(
-      /\/+$/,
-      '',
-    )
-    if (!host.startsWith('http://') && !host.startsWith('https://')) {
-      host = `https://${host}`
-    }
-    return host
+    return formatGitLabHost(this.config.gitlab.host)
   }
 
-  private buildAuthenticatedGitLabUrl(repoPath: string): string {
-    const baseUrl = new URL(`${this.formatGitLabHost()}/${repoPath}.git`)
-    if (this.config.gitlab.token) {
-      core.setSecret(this.config.gitlab.token)
-      baseUrl.username = 'oauth2'
-      baseUrl.password = this.config.gitlab.token
-    }
-    return baseUrl.toString()
+  private buildGitLabRemoteUrl(repoPath: string): string {
+    return buildGitLabRemoteUrl(this.config.gitlab.host, repoPath)
   }
 
   private async resolveGitLabRepoPath(): Promise<string | null> {
@@ -282,15 +276,26 @@ export class BranchHelper {
       if (!resolvedGitLabPath) {
         throw new Error('Could not determine GitLab repository path')
       }
-      const gitlabRemoteUrl =
-        this.buildAuthenticatedGitLabUrl(resolvedGitLabPath)
+      const secrets = [this.config.gitlab.token, this.config.github.token]
+      const gitlabRemoteUrl = this.buildGitLabRemoteUrl(resolvedGitLabPath)
 
-      await exec.exec('git', ['remote', 'add', 'gitlab', gitlabRemoteUrl], {
-        cwd: tmpDir,
-      })
+      await execGitSilent(
+        ['remote', 'add', 'gitlab', gitlabRemoteUrl],
+        tmpDir,
+        secrets,
+      )
 
       try {
-        await exec.exec('git', ['fetch', 'gitlab', commitSha], { cwd: tmpDir })
+        const gitlabAuthArgs = buildGitAuthArgs(
+          gitlabRemoteUrl,
+          'oauth2',
+          this.config.gitlab.token,
+        )
+        await execGitSilent(
+          [...gitlabAuthArgs, 'fetch', 'gitlab', commitSha],
+          tmpDir,
+          secrets,
+        )
       } catch (fetchError) {
         throw new Error(
           `Failed to fetch commit ${commitSha} from GitLab: ${String(fetchError)}`,
@@ -298,19 +303,32 @@ export class BranchHelper {
         )
       }
 
-      if (this.config.github.token) {
-        core.setSecret(this.config.github.token)
-      }
-      const githubAuthUrl = `https://x-access-token:${this.config.github.token}@github.com/${this.config.github.owner}/${this.config.github.repo}.git`
-      await exec.exec('git', ['remote', 'add', 'github', githubAuthUrl], {
-        cwd: tmpDir,
-      })
+      const githubRemoteUrl = buildGitHubRemoteUrl(
+        this.config.github.owner,
+        this.config.github.repo,
+      )
+      await execGitSilent(
+        ['remote', 'add', 'github', githubRemoteUrl],
+        tmpDir,
+        secrets,
+      )
 
       try {
-        await exec.exec(
-          'git',
-          ['push', '-f', 'github', `${commitSha}:refs/heads/${name}`],
-          { cwd: tmpDir },
+        const githubAuthArgs = buildGitAuthArgs(
+          githubRemoteUrl,
+          'x-access-token',
+          this.config.github.token,
+        )
+        await execGitSilent(
+          [
+            ...githubAuthArgs,
+            'push',
+            '-f',
+            'github',
+            `${commitSha}:refs/heads/${name}`,
+          ],
+          tmpDir,
+          secrets,
         )
       } catch (pushError) {
         const errorStr = String(pushError)
@@ -364,16 +382,28 @@ export class BranchHelper {
         { cwd: tmpDir },
       )
 
-      if (this.config.github.token) {
-        core.setSecret(this.config.github.token)
-      }
-      const githubUrl = `https://x-access-token:${this.config.github.token}@github.com/${this.config.github.owner}/${this.config.github.repo}.git`
-      await exec.exec('git', ['remote', 'add', 'github', githubUrl], {
-        cwd: tmpDir,
-      })
+      const secrets = [this.config.gitlab.token, this.config.github.token]
+      const githubRemoteUrl = buildGitHubRemoteUrl(
+        this.config.github.owner,
+        this.config.github.repo,
+      )
+      await execGitSilent(
+        ['remote', 'add', 'github', githubRemoteUrl],
+        tmpDir,
+        secrets,
+      )
 
       try {
-        await exec.exec('git', ['fetch', 'github', commitSha], { cwd: tmpDir })
+        const githubAuthArgs = buildGitAuthArgs(
+          githubRemoteUrl,
+          'x-access-token',
+          this.config.github.token,
+        )
+        await execGitSilent(
+          [...githubAuthArgs, 'fetch', 'github', commitSha],
+          tmpDir,
+          secrets,
+        )
       } catch (fetchError) {
         throw new Error(
           `Failed to fetch commit ${commitSha} from GitHub: ${String(fetchError)}`,
@@ -381,16 +411,29 @@ export class BranchHelper {
         )
       }
 
-      const gitlabAuthUrl = this.buildAuthenticatedGitLabUrl(resolvedPath)
-      await exec.exec('git', ['remote', 'add', 'gitlab', gitlabAuthUrl], {
-        cwd: tmpDir,
-      })
+      const gitlabRemoteUrl = this.buildGitLabRemoteUrl(resolvedPath)
+      await execGitSilent(
+        ['remote', 'add', 'gitlab', gitlabRemoteUrl],
+        tmpDir,
+        secrets,
+      )
 
       try {
-        await exec.exec(
-          'git',
-          ['push', '-f', 'gitlab', `${commitSha}:refs/heads/${name}`],
-          { cwd: tmpDir },
+        const gitlabAuthArgs = buildGitAuthArgs(
+          gitlabRemoteUrl,
+          'oauth2',
+          this.config.gitlab.token,
+        )
+        await execGitSilent(
+          [
+            ...gitlabAuthArgs,
+            'push',
+            '-f',
+            'gitlab',
+            `${commitSha}:refs/heads/${name}`,
+          ],
+          tmpDir,
+          secrets,
         )
       } catch (pushError) {
         const errorStr = String(pushError)

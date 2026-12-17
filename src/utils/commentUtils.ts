@@ -259,11 +259,16 @@ export class CommentFormatter {
 export function getCommentSyncOptions(
   config: Config,
   type: 'issues' | 'pullRequests',
+  platform?: 'github' | 'gitlab',
 ): CommentSyncOptions {
+  const platformSync =
+    platform === 'github'
+      ? config.github.sync
+      : platform === 'gitlab'
+        ? config.gitlab.sync
+        : config.github.sync || config.gitlab.sync
   const syncConfig =
-    type === 'issues'
-      ? config.github.sync?.issues || config.gitlab.sync?.issues
-      : config.github.sync?.pullRequests || config.gitlab.sync?.pullRequests
+    type === 'issues' ? platformSync?.issues : platformSync?.pullRequests
 
   return {
     enabled: syncConfig?.comments?.enabled || false,

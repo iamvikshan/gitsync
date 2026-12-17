@@ -5,6 +5,12 @@ import * as fs from 'fs'
 import * as path from 'path'
 import { GitHubClient } from '@/src/structures/GitHub'
 import { GitLabClient } from '@/src/structures/GitLab'
+import {
+  buildGitHubRemoteUrl,
+  buildGitLabRemoteUrl,
+  buildGitAuthArgs,
+  execGitSilent,
+} from './gitAuth'
 
 export interface TimelineDivergence {
   hasCommonHistory: boolean
@@ -53,17 +59,15 @@ export class TimelineManager {
     try {
       await this.setupTempRepo()
 
-      // Add both remotes
-      await this.addRemote('source', this.getRepoUrl(sourceClient))
-      await this.addRemote('target', this.getRepoUrl(targetClient))
+      // Add both remotes without embedding credentials in URLs or .git/config
+      const sourceUrl = this.getRepoUrl(sourceClient)
+      const targetUrl = this.getRepoUrl(targetClient)
+      await this.addRemote('source', sourceUrl)
+      await this.addRemote('target', targetUrl)
 
-      // Fetch both branches
-      await exec.exec('git', ['fetch', 'source', branchName], {
-        cwd: this.tmpDir,
-      })
-      await exec.exec('git', ['fetch', 'target', branchName], {
-        cwd: this.tmpDir,
-      })
+      // Fetch both branches using scoped http.extraHeader auth
+      await this.fetchRemote(sourceClient, 'source', sourceUrl, branchName)
+      await this.fetchRemote(targetClient, 'target', targetUrl, branchName)
 
       // Find merge base
       let mergeBase = ''
@@ -184,17 +188,15 @@ export class TimelineManager {
     try {
       await this.setupTempRepo()
 
-      // Add remotes
-      await this.addRemote('source', this.getRepoUrl(sourceClient))
-      await this.addRemote('target', this.getRepoUrl(targetClient))
+      // Add remotes without embedding credentials in URLs or .git/config
+      const sourceUrl = this.getRepoUrl(sourceClient)
+      const targetUrl = this.getRepoUrl(targetClient)
+      await this.addRemote('source', sourceUrl)
+      await this.addRemote('target', targetUrl)
 
-      // Fetch branches
-      await exec.exec('git', ['fetch', 'source', branchName], {
-        cwd: this.tmpDir,
-      })
-      await exec.exec('git', ['fetch', 'target', branchName], {
-        cwd: this.tmpDir,
-      })
+      // Fetch branches using scoped http.extraHeader auth
+      await this.fetchRemote(sourceClient, 'source', sourceUrl, branchName)
+      await this.fetchRemote(targetClient, 'target', targetUrl, branchName)
 
       // Checkout target branch
       await exec.exec(
@@ -745,17 +747,36 @@ export class TimelineManager {
   }
 
   private async addRemote(name: string, url: string): Promise<void> {
-    await exec.exec('git', ['remote', 'add', name, url], { cwd: this.tmpDir })
+    await execGitSilent(['remote', 'add', name, url], this.tmpDir)
+  }
+
+  private async fetchRemote(
+    client: GitHubClient | GitLabClient,
+    remoteName: string,
+    remoteUrl: string,
+    branchName: string,
+  ): Promise<void> {
+    const isGitHub = client instanceof GitHubClient
+    const token = isGitHub
+      ? client.config.github.token
+      : client.config.gitlab.token
+    const username = isGitHub ? 'x-access-token' : 'oauth2'
+    const authArgs = buildGitAuthArgs(remoteUrl, username, token)
+    await execGitSilent(
+      [...authArgs, 'fetch', remoteName, branchName],
+      this.tmpDir,
+      [token],
+    )
   }
 
   private getRepoUrl(client: GitHubClient | GitLabClient): string {
     if (client instanceof GitHubClient) {
-      const token = client.config.github.token
-      return `https://${token}@github.com/${client.repo.owner}/${client.repo.repo}.git`
+      return buildGitHubRemoteUrl(client.repo.owner, client.repo.repo)
     } else {
-      const token = client.config.gitlab.token
-      const host = client.config.gitlab.host || 'https://gitlab.com'
-      return `https://${token}@${host.replace('https://', '')}/${client.config.gitlab.owner}/${client.config.gitlab.repo}.git`
+      return buildGitLabRemoteUrl(
+        client.config.gitlab.host,
+        `${client.config.gitlab.owner}/${client.config.gitlab.repo}`,
+      )
     }
   }
 
