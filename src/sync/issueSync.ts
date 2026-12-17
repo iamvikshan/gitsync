@@ -69,6 +69,11 @@ function findMatchingTargetIssue(
   return undefined
 }
 
+/**
+ * Strict pairing matcher for comment-only sync.
+ * Refuses bare title-only matches and uncorroborated source markers so
+ * unrelated threads cannot receive mirrored comments.
+ */
 export function compareIssues(
   sourceIssues: Issue[],
   targetIssues: Issue[],
@@ -332,6 +337,97 @@ export async function syncIssues(
       }`,
     )
     throw error
+  }
+}
+
+/**
+ * Synchronize comments only onto already-matched target issues without
+ * creating, updating, or closing parent issues.
+ */
+export async function syncIssueCommentsOnly(
+  source: GitHubClient | GitLabClient,
+  target: GitHubClient | GitLabClient,
+): Promise<void> {
+  const sourcePlatform: SyncPlatform =
+    source instanceof GitHubClient ? 'github' : 'gitlab'
+  const targetPlatform: SyncPlatform =
+    sourcePlatform === 'github' ? 'gitlab' : 'github'
+
+  const commentSyncOptions = getCommentSyncOptions(
+    source.config,
+    'issues',
+    sourcePlatform,
+  )
+  if (!commentSyncOptions.enabled) {
+    return
+  }
+
+  const sourceIssues = await source.syncIssues()
+  const targetIssues = await target.syncIssues()
+
+  const targetBySourceId = new Map<number, Issue>()
+  const targetByNumber = new Map<number, Issue>()
+  for (const targetIssue of targetIssues) {
+    if (targetIssue.number !== undefined) {
+      targetByNumber.set(targetIssue.number, targetIssue)
+    }
+    const meta = parseSyncMeta(targetIssue.body)
+    if (meta?.type === 'issue' && meta.platform === sourcePlatform) {
+      targetBySourceId.set(meta.id, targetIssue)
+    }
+  }
+
+  core.startGroup('Issue Comment-Only Operations')
+  try {
+    for (const sourceIssue of sourceIssues) {
+      try {
+        if (!sourceIssue.comments || sourceIssue.comments.length === 0) {
+          continue
+        }
+
+        let targetIssue =
+          sourceIssue.number !== undefined
+            ? targetBySourceId.get(sourceIssue.number)
+            : undefined
+
+        if (!targetIssue) {
+          const sourceMeta = parseSyncMeta(sourceIssue.body)
+          if (
+            sourceMeta?.type === 'issue' &&
+            sourceMeta.platform === targetPlatform
+          ) {
+            const candidate = targetByNumber.get(sourceMeta.id)
+            if (candidate) {
+              const cleanSourceBody = stripSyncFooter(sourceIssue.body)
+              const cleanTargetBody = stripSyncFooter(candidate.body)
+              if (
+                candidate.title === sourceIssue.title ||
+                (cleanSourceBody.length > 0 &&
+                  cleanSourceBody === cleanTargetBody)
+              ) {
+                targetIssue = candidate
+              }
+            }
+          }
+        }
+        if (!targetIssue?.number) {
+          core.debug(
+            `Skipping comments for unmatched issue "${sourceIssue.title}"`,
+          )
+          continue
+        }
+
+        await syncIssueComments(source, target, sourceIssue, targetIssue.number)
+      } catch (error) {
+        core.warning(
+          `Failed to sync comments for issue "${sourceIssue.title}": ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        )
+      }
+    }
+  } finally {
+    core.endGroup()
   }
 }
 

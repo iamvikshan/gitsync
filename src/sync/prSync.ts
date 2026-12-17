@@ -57,6 +57,11 @@ function findMatchingTargetPR(
   return undefined
 }
 
+/**
+ * Strict pairing matcher for PR comment-only sync.
+ * Refuses bare title-only matches and uncorroborated source markers so
+ * unrelated pull requests cannot receive mirrored comments.
+ */
 function buildSyncedPRDescription(
   sourcePR: PullRequest,
   sourcePlatform: SyncPlatform,
@@ -293,6 +298,99 @@ export async function syncPullRequests(
       `Failed to sync pull requests: ${error instanceof Error ? error.message : String(error)}`,
     )
     throw error
+  }
+}
+
+/**
+ * Synchronize comments only onto already-matched target PRs/MRs without
+ * creating, updating, or closing parent pull requests.
+ */
+export async function syncPRCommentsOnly(
+  source: GitHubClient | GitLabClient,
+  target: GitHubClient | GitLabClient,
+): Promise<void> {
+  const sourcePlatform: SyncPlatform =
+    source instanceof GitHubClient ? 'github' : 'gitlab'
+  const targetPlatform: SyncPlatform =
+    sourcePlatform === 'github' ? 'gitlab' : 'github'
+
+  const commentSyncOptions = getCommentSyncOptions(
+    source.config,
+    'pullRequests',
+    sourcePlatform,
+  )
+  if (!commentSyncOptions.enabled) {
+    return
+  }
+
+  const sourcePRs = await source.syncPullRequests()
+  const targetPRs = await target.syncPullRequests()
+
+  const targetBySourceId = new Map<number, PullRequest>()
+  const targetByNumber = new Map<number, PullRequest>()
+  for (const targetPR of targetPRs) {
+    if (targetPR.number !== undefined) {
+      targetByNumber.set(targetPR.number, targetPR)
+    }
+    const meta = parseSyncMeta(targetPR.description)
+    if (meta?.type === 'pr' && meta.platform === sourcePlatform) {
+      targetBySourceId.set(meta.id, targetPR)
+    }
+  }
+
+  core.startGroup('Pull Request Comment-Only Operations')
+  try {
+    for (const sourcePR of sourcePRs) {
+      try {
+        if (!sourcePR.comments || sourcePR.comments.length === 0) {
+          continue
+        }
+
+        let targetPR =
+          sourcePR.number !== undefined
+            ? targetBySourceId.get(sourcePR.number)
+            : undefined
+
+        if (!targetPR) {
+          const sourceMeta = parseSyncMeta(sourcePR.description)
+          if (
+            sourceMeta?.type === 'pr' &&
+            sourceMeta.platform === targetPlatform
+          ) {
+            const candidate = targetByNumber.get(sourceMeta.id)
+            if (candidate) {
+              const cleanSourceDesc = stripSyncFooter(sourcePR.description)
+              const cleanTargetDesc = stripSyncFooter(candidate.description)
+              if (
+                candidate.title === sourcePR.title ||
+                (sourcePR.sourceBranch &&
+                  sourcePR.targetBranch &&
+                  candidate.sourceBranch === sourcePR.sourceBranch &&
+                  candidate.targetBranch === sourcePR.targetBranch) ||
+                (cleanSourceDesc.length > 0 &&
+                  cleanSourceDesc === cleanTargetDesc)
+              ) {
+                targetPR = candidate
+              }
+            }
+          }
+        }
+        if (!targetPR?.number) {
+          core.debug(`Skipping comments for unmatched PR "${sourcePR.title}"`)
+          continue
+        }
+
+        await syncPRComments(source, target, sourcePR, targetPR.number)
+      } catch (error) {
+        core.warning(
+          `Failed to sync comments for PR "${sourcePR.title}": ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        )
+      }
+    }
+  } finally {
+    core.endGroup()
   }
 }
 

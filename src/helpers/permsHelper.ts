@@ -59,6 +59,8 @@ export class PermsHelper {
         permissionChecks,
         this.config.github.sync,
         `${this.repo.owner}/${this.repo.repo}`,
+        this.config.gitlab.sync,
+        this.config.gitlab.enabled,
       )
 
       core.info('\x1b[32m✓ Repository Access Verified\x1b[0m')
@@ -112,6 +114,8 @@ export class PermsHelper {
         permissionChecks,
         this.config.gitlab.sync,
         `${this.repo.owner}/${this.repo.repo}`,
+        this.config.github.sync,
+        this.config.github.enabled,
       )
 
       core.info(

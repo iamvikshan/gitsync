@@ -3,8 +3,10 @@
 import * as core from '@actions/core'
 import { getConfig } from './config'
 import { syncBranches, syncBranchesBidirectional } from './sync/branchSync'
-import { syncPullRequests } from './sync/prSync'
-import { syncIssues } from './sync/issueSync'
+import {
+  buildSocialOperations,
+  executeSocialOperations,
+} from './sync/socialSync'
 import { syncReleases } from './sync/releaseSync'
 import { ClientManager } from './structures/clientManager'
 import { syncTags } from './sync/tagSync'
@@ -152,40 +154,13 @@ async function run(): Promise<void> {
         },
       ]
 
-      const socialOperations: {
-        name: string
-        enabled: boolean
-        operation: () => Promise<void>
-      }[] = [
-        // PHASE 4: Social features (MEDIUM - can run in parallel)
-        {
-          name: '\x1b[32m🔀 Pull Requests (GitHub → GitLab)\x1b[0m',
-          enabled: config.github.sync?.pullRequests.enabled || false,
-          operation: async () => {
-            await syncPullRequests(githubClient, gitlabClient)
-          },
-        },
-        {
-          name: '\x1b[32m🔀 Pull Requests (GitLab → GitHub)\x1b[0m',
-          enabled: config.gitlab.sync?.pullRequests.enabled || false,
-          operation: async () => {
-            await syncPullRequests(gitlabClient, githubClient)
-          },
-        },
-        {
-          name: '\x1b[35m❗ Issues (GitHub → GitLab)\x1b[0m',
-          enabled: config.github.sync?.issues.enabled || false,
-          operation: async () => {
-            await syncIssues(githubClient, gitlabClient)
-          },
-        },
-        {
-          name: '\x1b[35m❗ Issues (GitLab → GitHub)\x1b[0m',
-          enabled: config.gitlab.sync?.issues.enabled || false,
-          operation: async () => {
-            await syncIssues(gitlabClient, githubClient)
-          },
-        },
+      const {
+        entityOperations: socialEntityOperations,
+        commentOnlyOperations: socialCommentOperations,
+      } = buildSocialOperations(config, githubClient, gitlabClient)
+      const socialOperations = [
+        ...socialEntityOperations,
+        ...socialCommentOperations,
       ]
 
       // Execute sync operations in chronological order
@@ -308,38 +283,17 @@ async function run(): Promise<void> {
         )
       }
 
-      // PHASE 4: Social operations - parallel within phase
+      // PHASE 4: Social operations (entity sync first, then decoupled comment-only passes)
       const enabledSocialOps = socialOperations.filter(op => op.enabled)
       if (enabledSocialOps.length > 0) {
         core.info(
-          '\x1b[90m📋 Phase 4: Social feature synchronization (PRs & Issues)\x1b[0m',
+          'Phase 4: Social feature synchronization (PRs, Issues & Comments)',
         )
-        const socialResults = await Promise.allSettled(
-          enabledSocialOps.map(async syncOp => {
-            try {
-              core.info(`\x1b[90m➜ Starting: ${syncOp.name}\x1b[0m`)
-              await syncOp.operation()
-              core.info(`\x1b[32m✓ Completed: ${syncOp.name}\x1b[0m`)
-              return { name: syncOp.name, status: 'success' }
-            } catch (error) {
-              const errorMessage =
-                error instanceof Error ? error.message : String(error)
-              core.error(
-                `\x1b[31m❌ Failed: ${syncOp.name} - ${errorMessage}\x1b[0m`,
-              )
-              return {
-                name: syncOp.name,
-                status: 'failed',
-                error: errorMessage,
-              }
-            }
-          }),
+        const socialResults = await executeSocialOperations(
+          socialEntityOperations,
+          socialCommentOperations,
         )
-        results.push(
-          ...socialResults.map(r =>
-            r.status === 'fulfilled' ? r.value : r.reason,
-          ),
-        )
+        results.push(...socialResults)
       }
 
       // Report results
