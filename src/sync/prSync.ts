@@ -41,7 +41,7 @@ export async function syncPullRequests(
   try {
     const sourcePRs = await source.syncPullRequests()
 
-    const targetPRs = await target.syncPullRequests()
+    const targetPRs = await target.syncPullRequests({ includeComments: false })
 
     logSyncPlan(sourcePRs, targetPRs)
 
@@ -198,16 +198,21 @@ async function formatPRComments(
   source: GitHubClient | GitLabClient,
   sourcePR: PullRequest,
 ): Promise<PullRequest> {
-  if (!sourcePR.comments || sourcePR.comments.length === 0) {
-    return sourcePR
-  }
-
+  const sourcePlatform = source instanceof GitHubClient ? 'github' : 'gitlab'
   const commentSyncOptions = getCommentSyncOptions(
     source.config,
     'pullRequests',
+    sourcePlatform,
   )
 
   if (!commentSyncOptions.enabled) {
+    return {
+      ...sourcePR,
+      comments: [],
+    }
+  }
+
+  if (!sourcePR.comments || sourcePR.comments.length === 0) {
     return sourcePR
   }
 

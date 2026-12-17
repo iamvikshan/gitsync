@@ -190,24 +190,52 @@ export class RepoHelper {
     }
   }
 
+  private isNotFoundError(error: unknown): boolean {
+    const err = error as {
+      status?: number
+      response?: { status?: number }
+      cause?: { status?: number; response?: { status?: number } }
+      message?: string
+    }
+    const status =
+      err?.response?.status ??
+      err?.cause?.response?.status ??
+      err?.status ??
+      err?.cause?.status
+    if (status === 404) {
+      return true
+    }
+    const msg = (err?.message || String(error)).toLowerCase()
+    return msg.includes('404') || msg.includes('not found')
+  }
+
   private async findGitLabNamespace(): Promise<
     { id: number; type: 'group' } | undefined
   > {
     try {
       const gitlab = this.client as Gitlab
+      const configuredOwner = this.repo.owner.trim()
 
       // 1. Check if the owner is a group namespace
       try {
-        const group = await gitlab.Groups.show(this.repo.owner)
+        const group = await gitlab.Groups.show(configuredOwner)
         if (group?.id) {
           core.info(
-            `Found group namespace: ${this.repo.owner} (ID: ${group.id})`,
+            `Found group namespace: ${configuredOwner} (ID: ${group.id})`,
           )
           return { id: group.id, type: 'group' }
         }
       } catch (error) {
+        if (!this.isNotFoundError(error)) {
+          core.warning(
+            `Group lookup for ${configuredOwner} failed with non-404 error (${
+              error instanceof Error ? error.message : String(error)
+            }), using default namespace`,
+          )
+          return undefined
+        }
         core.debug(
-          `${this.repo.owner} is not a group, checking personal namespace: ${error}`,
+          `${configuredOwner} is not a group, checking personal namespace: ${error}`,
         )
       }
 
@@ -223,14 +251,17 @@ export class RepoHelper {
       }
 
       if (currentUser?.username) {
-        if (currentUser.username === this.repo.owner) {
-          core.info(`Using personal namespace for user: ${this.repo.owner}`)
+        if (
+          currentUser.username.trim().toLowerCase() ===
+          configuredOwner.toLowerCase()
+        ) {
+          core.info(`Using personal namespace for user: ${configuredOwner}`)
           return undefined
         }
 
         // Owner doesn't match the authenticated user and isn't a group
         throw new Error(
-          `Namespace mismatch: configured owner "${this.repo.owner}" does not match ` +
+          `Namespace mismatch: configured owner "${configuredOwner}" does not match ` +
             `the authenticated GitLab user "${currentUser.username}" and is not a group. ` +
             `Cannot create projects in another user's namespace. ` +
             `Please ensure the gitlab.owner matches your GitLab username or is a group you have access to.`,

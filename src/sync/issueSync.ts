@@ -84,7 +84,7 @@ export async function syncIssues(
   try {
     // Fetch issues from both repositories
     const sourceIssues = await source.syncIssues()
-    const targetIssues = await target.syncIssues()
+    const targetIssues = await target.syncIssues({ includeComments: false })
 
     // Compare issues and determine required actions
     const issueComparisons = compareIssues(sourceIssues, targetIssues)
@@ -245,7 +245,12 @@ async function syncIssueComments(
     return
   }
 
-  const commentSyncOptions = getCommentSyncOptions(source.config, 'issues')
+  const sourcePlatform = source instanceof GitHubClient ? 'github' : 'gitlab'
+  const commentSyncOptions = getCommentSyncOptions(
+    source.config,
+    'issues',
+    sourcePlatform,
+  )
 
   if (!commentSyncOptions.enabled) {
     return

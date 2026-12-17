@@ -28,21 +28,25 @@ export class PullRequestHelper {
   }
 
   private isPullRequestCommentSyncActive(): boolean {
-    return Boolean(
-      this.config.github.sync?.pullRequests.comments?.enabled ||
-      this.config.gitlab.sync?.pullRequests.comments?.enabled,
-    )
+    if (this.platform === 'github') {
+      return Boolean(this.config.github.sync?.pullRequests.comments?.enabled)
+    }
+    return Boolean(this.config.gitlab.sync?.pullRequests.comments?.enabled)
   }
 
-  async syncPullRequests(): Promise<PullRequest[]> {
+  async syncPullRequests(options?: {
+    includeComments?: boolean
+  }): Promise<PullRequest[]> {
     if (this.platform === 'github') {
-      return this.syncGitHubPullRequests()
+      return this.syncGitHubPullRequests(options)
     } else {
-      return this.syncGitLabMergeRequests()
+      return this.syncGitLabMergeRequests(options)
     }
   }
 
-  private async syncGitHubPullRequests(): Promise<PullRequest[]> {
+  private async syncGitHubPullRequests(options?: {
+    includeComments?: boolean
+  }): Promise<PullRequest[]> {
     if (!this.isPullRequestSyncActive()) {
       return []
     }
@@ -56,7 +60,8 @@ export class PullRequestHelper {
         state: 'all',
       })
 
-      const shouldFetchComments = this.isPullRequestCommentSyncActive()
+      const shouldFetchComments =
+        options?.includeComments ?? this.isPullRequestCommentSyncActive()
       const processedPRs: PullRequest[] = await Promise.all(
         prs.map(async (pr): Promise<PullRequest> => {
           const comments = shouldFetchComments
@@ -118,7 +123,9 @@ export class PullRequestHelper {
     }
   }
 
-  private async syncGitLabMergeRequests(): Promise<PullRequest[]> {
+  private async syncGitLabMergeRequests(options?: {
+    includeComments?: boolean
+  }): Promise<PullRequest[]> {
     if (!this.isPullRequestSyncActive()) {
       return []
     }
@@ -133,6 +140,9 @@ export class PullRequestHelper {
         scope: 'all',
       })
 
+      const shouldFetchComments =
+        options?.includeComments ?? this.isPullRequestCommentSyncActive()
+
       const processedPRs = await Promise.all(
         mrs.map(
           async (mr: {
@@ -145,7 +155,7 @@ export class PullRequestHelper {
             labels?: string[]
             state: string
           }) => {
-            const comments = this.isPullRequestCommentSyncActive()
+            const comments = shouldFetchComments
               ? await gitlab.MergeRequestNotes.all(projectId, mr.iid)
               : []
 
