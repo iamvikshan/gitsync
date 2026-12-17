@@ -1285,4 +1285,209 @@ describe('PR #109 hardening: reverse-meta security, strict comment fetches, pagi
       state: 'closed',
     })
   })
+
+  test('preserves 4-space indented code, multi-blank-line code blocks, and trailing newlines verbatim through stripSyncFooter and compareIssues', async () => {
+    const indentedAndFenced =
+      '    const x = 1;\n\n```ts\nconst a = 1;\n\n\nconst b = 2;\n```\n\n'
+
+    // Without footer: returned byte-for-byte verbatim
+    expect(stripSyncFooter(indentedAndFenced)).toBe(indentedAndFenced)
+
+    // With generated footer appended: round-trips identically and second compareIssues skips
+    const config = buildConfig()
+    const ghClient = new GitHubClient(config, {
+      owner: 'octocat',
+      repo: 'hello-world',
+    })
+    ghClient.getRepoInfo = mock(async () => ({
+      owner: 'octocat',
+      repo: 'hello-world',
+      description: '',
+      url: 'https://github.com/octocat/hello-world',
+    }))
+    const link = await prepareSourceLink(ghClient, {
+      number: 55,
+      title: 'Code formatting',
+      body: indentedAndFenced,
+      labels: ['synced'],
+      state: 'open',
+    })
+    const syncedBody = `${stripSyncFooter(indentedAndFenced)}\n\n${link}`
+    expect(stripSyncFooter(syncedBody)).toBe(indentedAndFenced)
+
+    const secondPass = compareIssues(
+      [
+        {
+          number: 55,
+          title: 'Code formatting',
+          body: indentedAndFenced,
+          labels: ['synced'],
+          state: 'open',
+        },
+      ],
+      [
+        {
+          number: 88,
+          title: 'Code formatting',
+          body: syncedBody,
+          labels: ['synced'],
+          state: 'open',
+        },
+      ],
+      'github',
+      'gitlab',
+    )
+    expect(secondPass[0]?.action).toBe('skip')
+
+    // Literal footer inside a 4-space indented code block must NOT be stripped
+    const indentedFooterExample =
+      '    ---\n\n    **Synced from GitHub**\n    - **Original Issue**: [Ex](https://github.com/o/r/issues/1)'
+    expect(stripSyncFooter(indentedFooterExample)).toBe(indentedFooterExample)
+  })
+
+  test('ignores gitsync:meta and legacy markers inside fenced, tilde, indented, and inline code while resolving real trailing marker in quoted synced comments', async () => {
+    const fencedBacktick =
+      'Example marker:\n```html\n<!-- gitsync:meta platform=github type=comment id=42 -->\n```'
+    const fencedTilde =
+      'Tilde example:\n~~~\n<!-- gitsync:meta platform=gitlab type=comment id=43 -->\n~~~'
+    const inlineSpan =
+      'Use `<!-- gitsync:meta platform=github type=comment id=44 -->` in docs.'
+    const multiLineInline =
+      'Span ``code\n\n<!-- gitsync:meta platform=github type=comment id=45 -->`` end.'
+    const legacyCodeExample =
+      '```md\n*Synced from GitHub on 2026-01-01*\nhttps://github.com/o/r/issues/1#issuecomment-777\n```'
+
+    for (const sample of [
+      fencedBacktick,
+      fencedTilde,
+      inlineSpan,
+      multiLineInline,
+      legacyCodeExample,
+    ]) {
+      expect(parseSyncMeta(sample)).toBeNull()
+      expect(CommentFormatter.isCommentSynced(sample)).toBe(false)
+      expect(CommentFormatter.extractOriginalCommentId(sample)).toBeNull()
+    }
+
+    // Native comment containing a fenced marker example must sync normally
+    const config = buildConfig({ ghIssues: true, ghIssueComments: true })
+    const ghClient = new GitHubClient(config, {
+      owner: 'octocat',
+      repo: 'hello-world',
+    })
+    const glClient = new GitLabClient(config, {
+      owner: 'gl-user',
+      repo: 'hello-world',
+    })
+
+    const formattedQuoted = CommentFormatter.formatSyncedComment(
+      {
+        id: 999,
+        body: fencedBacktick,
+        author: 'alice',
+        createdAt: '2026-01-01T00:00:00Z',
+      },
+      ghClient,
+      12,
+      getCommentSyncOptions(config, 'issues', 'github'),
+    )
+    // Quoted synced comment contains inner fake id=42 AND real trailing id=999 -> must resolve to 999
+    expect(parseSyncMeta(formattedQuoted)).toEqual({
+      platform: 'github',
+      type: 'comment',
+      id: 999,
+    })
+    expect(CommentFormatter.isCommentSynced(formattedQuoted)).toBe(true)
+    expect(CommentFormatter.extractOriginalCommentId(formattedQuoted)).toBe(999)
+
+    ghClient.syncIssues = mock(async () => [
+      {
+        number: 12,
+        title: 'Docs issue',
+        body: 'body',
+        labels: ['synced'],
+        state: 'open',
+        comments: [
+          {
+            id: 999,
+            body: fencedBacktick,
+            author: 'alice',
+            createdAt: '2026-01-01T00:00:00Z',
+          },
+        ],
+      },
+    ])
+    glClient.syncIssues = mock(async () => [
+      {
+        number: 44,
+        title: 'Docs issue',
+        body: `body\n${formatSyncMeta({ platform: 'github', type: 'issue', id: 12 })}`,
+        labels: ['synced'],
+        state: 'open',
+      },
+    ])
+    const createCommentMock = mock(async () => {})
+    glClient.issues.fetchIssueCommentsStrict = mock(async () => [])
+    glClient.issues.createIssueComment = createCommentMock
+
+    await syncIssues(ghClient, glClient)
+    expect(createCommentMock).toHaveBeenCalledTimes(1)
+  })
+
+  test('direct PullRequestHelper.createPullRequest posts supplied pr.comments and warns without throwing on per-comment failure', async () => {
+    const config = buildConfig({ ghPRs: true, glPRs: true })
+    const callOrder: string[] = []
+
+    const mockGitlab = {
+      MergeRequests: {
+        create: mock(async () => {
+          callOrder.push('create')
+          return { iid: 51 }
+        }),
+        edit: mock(async () => {
+          callOrder.push('edit')
+        }),
+      },
+      MergeRequestNotes: {
+        create: mock(async (_pid: number, _iid: number, body: string) => {
+          callOrder.push(`note:${body}`)
+          if (body === 'bad comment') {
+            throw new Error('500 note failed')
+          }
+        }),
+      },
+    }
+
+    const glHelper = new PullRequestHelper(
+      mockGitlab as never,
+      'gitlab',
+      { owner: 'gl-user', repo: 'hello-world' },
+      config,
+      async () => 42,
+    )
+
+    const createdIid = await glHelper.createPullRequest({
+      id: 1,
+      number: 1,
+      title: 'Direct MR',
+      description: 'desc',
+      sourceBranch: 'feat',
+      targetBranch: 'main',
+      labels: [],
+      state: 'closed',
+      comments: [
+        { id: 1, body: 'bad comment', author: 'a', createdAt: '' },
+        { id: 2, body: 'good comment', author: 'a', createdAt: '' },
+      ],
+    })
+
+    expect(createdIid).toBe(51)
+    // Notes must be posted AFTER state transition (edit) and failures must not abort or throw
+    expect(callOrder).toEqual([
+      'create',
+      'edit',
+      'note:bad comment',
+      'note:good comment',
+    ])
+  })
 })
