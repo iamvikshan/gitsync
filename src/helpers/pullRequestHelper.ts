@@ -16,6 +16,24 @@ export class PullRequestHelper {
     private getProjectId?: () => Promise<number>,
   ) {}
 
+  private isPullRequestSyncActive(): boolean {
+    const gh = this.config.github.sync?.pullRequests
+    const gl = this.config.gitlab.sync?.pullRequests
+    return Boolean(
+      gh?.enabled ||
+      gl?.enabled ||
+      gh?.comments?.enabled ||
+      gl?.comments?.enabled,
+    )
+  }
+
+  private isPullRequestCommentSyncActive(): boolean {
+    return Boolean(
+      this.config.github.sync?.pullRequests.comments?.enabled ||
+      this.config.gitlab.sync?.pullRequests.comments?.enabled,
+    )
+  }
+
   async syncPullRequests(): Promise<PullRequest[]> {
     if (this.platform === 'github') {
       return this.syncGitHubPullRequests()
@@ -25,7 +43,7 @@ export class PullRequestHelper {
   }
 
   private async syncGitHubPullRequests(): Promise<PullRequest[]> {
-    if (!this.config.gitlab.sync?.pullRequests.enabled) {
+    if (!this.isPullRequestSyncActive()) {
       return []
     }
 
@@ -38,12 +56,17 @@ export class PullRequestHelper {
         state: 'all',
       })
 
-      const processedPRs = await Promise.all(
-        prs.map(async (pr: unknown) => {
-          const { data: comments } = await octokit.rest.issues.listComments({
-            ...this.repo,
-            issue_number: pr.number,
-          })
+      const shouldFetchComments = this.isPullRequestCommentSyncActive()
+      const processedPRs: PullRequest[] = await Promise.all(
+        prs.map(async (pr): Promise<PullRequest> => {
+          const comments = shouldFetchComments
+            ? (
+                await octokit.rest.issues.listComments({
+                  ...this.repo,
+                  issue_number: pr.number,
+                })
+              ).data
+            : []
 
           const { data: reviews } = await octokit.rest.pulls.listReviews({
             ...this.repo,
@@ -57,30 +80,28 @@ export class PullRequestHelper {
             description: pr.body || '',
             sourceBranch: pr.head.ref,
             targetBranch: pr.base.ref,
-            labels: pr.labels.map((label: unknown) => label.name),
+            labels: pr.labels.map(label => label.name ?? '').filter(Boolean),
             state: pr.merged_at
               ? 'merged'
-              : (pr.state as 'open' | 'closed' | 'merged'),
-            comments: comments.map(
-              (comment: unknown): Comment => ({
-                id: comment.id,
-                body: comment.body || '',
-                author: comment.user?.login || '',
-                createdAt: comment.created_at,
-              }),
-            ),
-            reviews: reviews.map(
-              (review: unknown): Review => ({
-                id: review.id,
-                state: review.state.toLowerCase() as
-                  | 'approved'
-                  | 'changes_requested'
-                  | 'commented',
-                body: review.body || '',
-                author: review.user?.login || '',
-                createdAt: review.submitted_at || '',
-              }),
-            ),
+              : pr.state === 'closed'
+                ? 'closed'
+                : 'open',
+            comments: comments.map((comment): Comment => ({
+              id: comment.id,
+              body: comment.body || '',
+              author: comment.user?.login || '',
+              createdAt: comment.created_at,
+            })),
+            reviews: reviews.map((review): Review => ({
+              id: review.id,
+              state: review.state.toLowerCase() as
+                | 'approved'
+                | 'changes_requested'
+                | 'commented',
+              body: review.body || '',
+              author: review.user?.login || '',
+              createdAt: review.submitted_at || '',
+            })),
           }
         }),
       )
@@ -98,7 +119,7 @@ export class PullRequestHelper {
   }
 
   private async syncGitLabMergeRequests(): Promise<PullRequest[]> {
-    if (!this.config.github.sync?.pullRequests.enabled) {
+    if (!this.isPullRequestSyncActive()) {
       return []
     }
 
@@ -124,10 +145,9 @@ export class PullRequestHelper {
             labels?: string[]
             state: string
           }) => {
-            const comments = await gitlab.MergeRequestNotes.all(
-              projectId,
-              mr.iid,
-            )
+            const comments = this.isPullRequestCommentSyncActive()
+              ? await gitlab.MergeRequestNotes.all(projectId, mr.iid)
+              : []
 
             return {
               id: mr.id,
@@ -137,21 +157,17 @@ export class PullRequestHelper {
               sourceBranch: mr.source_branch,
               targetBranch: mr.target_branch,
               labels: LabelHelper.combineLabels(mr.labels, 'gitlab'),
-              state:
-                mr.state === 'merged'
-                  ? 'merged'
-                  : mr.state === 'opened'
-                    ? 'open'
-                    : 'closed',
-              comments: comments.map(
-                (comment: unknown): Comment => ({
-                  id: comment.id,
-                  body: comment.body || '',
-                  author:
-                    comment.author?.username || comment.author?.name || '',
-                  createdAt: comment.created_at,
-                }),
-              ),
+              state: (mr.state === 'merged'
+                ? 'merged'
+                : mr.state === 'opened'
+                  ? 'open'
+                  : 'closed') as 'open' | 'closed' | 'merged',
+              comments: comments.map((comment): Comment => ({
+                id: comment.id,
+                body: comment.body || '',
+                author: comment.author?.username || comment.author?.name || '',
+                createdAt: String(comment.created_at),
+              })),
             }
           },
         ),
@@ -274,7 +290,7 @@ export class PullRequestHelper {
         pull_number: number,
       })
 
-      const updatePayload: unknown = {
+      const updatePayload: Parameters<typeof octokit.rest.pulls.update>[0] = {
         ...this.repo,
         pull_number: number,
         title: pr.title,
@@ -284,7 +300,7 @@ export class PullRequestHelper {
       if (!currentPR.merged_at) {
         if (pr.state === 'merged') {
           updatePayload.state = 'closed'
-        } else {
+        } else if (pr.state === 'open' || pr.state === 'closed') {
           updatePayload.state = pr.state
         }
       }

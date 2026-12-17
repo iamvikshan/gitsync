@@ -61,13 +61,15 @@ export async function prepareSourceLink(
   sourceIssue: Issue,
 ): Promise<string> {
   const repoInfo = await sourceClient.getRepoInfo()
-  const platform = sourceClient instanceof GitHubClient ? 'GitHub' : 'GitLab'
+  const isGitHub = sourceClient instanceof GitHubClient
+  const platform = isGitHub ? 'GitHub' : 'GitLab'
+  const issuePath = isGitHub ? 'issues' : '-/issues'
 
   return `
 ---
 
 **📋 Synced from ${platform}**
-- **Original Issue**: [${sourceIssue.title}](${repoInfo.url}/issues/${sourceIssue.number})
+- **Original Issue**: [${sourceIssue.title}](${repoInfo.url}/${issuePath}/${sourceIssue.number})
 - **Repository**: [${repoInfo.owner}/${repoInfo.repo}](${repoInfo.url})
 - **Platform**: ${platform}
 

@@ -570,10 +570,18 @@ export async function syncBranches(
   target: GitHubClient | GitLabClient,
 ): Promise<void> {
   const config = source.config // Use source client's config
-  // Fetch branches from both repositories
+  // Fetch branches from both repositories using the source platform's branch filter
+  const sourceBranchConfig =
+    source instanceof GitLabClient
+      ? source.config.gitlab.sync?.branches
+      : source.config.github.sync?.branches
   const sourceBranches = await source.fetchBranches({
-    includeProtected: source.config.github.sync?.branches.protected,
-    pattern: source.config.github.sync?.branches.pattern,
+    ...(sourceBranchConfig?.protected !== undefined && {
+      includeProtected: sourceBranchConfig.protected,
+    }),
+    ...(sourceBranchConfig?.pattern !== undefined && {
+      pattern: sourceBranchConfig.pattern,
+    }),
   })
 
   const targetBranches = await target.fetchBranches()
