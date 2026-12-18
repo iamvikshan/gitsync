@@ -616,7 +616,7 @@ export async function syncPRComments(
       ? []
       : await getExistingTargetPRComments(target, targetPRNumber)
 
-    await migrateLegacyComments({
+    const migrationResult = await migrateLegacyComments({
       source,
       target,
       entityType: 'pr',
@@ -630,10 +630,19 @@ export async function syncPRComments(
       reverseCommentSyncOptions,
     })
 
+    if (migrationResult.skipSync) {
+      core.warning(
+        `Skipping comment sync for PR #${targetPRNumber} due to ambiguous legacy comment without stable ID`,
+      )
+      return
+    }
+
     const nativeComments = sourcePR.comments.filter(
       comment =>
         !CommentFormatter.isCommentSynced(comment.body) &&
-        !isLegacyMirroredComment(comment.body, targetPlatform),
+        !isLegacyMirroredComment(comment.body, targetPlatform) &&
+        (comment.id === undefined ||
+          !migrationResult.quarantinedSourceIds.has(comment.id)),
     )
 
     if (nativeComments.length === 0) {

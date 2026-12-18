@@ -1835,7 +1835,7 @@ ${formatSyncMeta({ platform: 'gitlab', type: 'issue', id: 70 })}`,
         syncReplies: true,
       },
     })
-    expect(inlineMigrated).toBe(1)
+    expect(inlineMigrated.migratedCount).toBe(1)
     expect(stampedBodies[0]?.id).toBe(801)
     expect(stampedBodies[0]?.body).toContain('Details\n\\/example value')
     expect(stampedBodies[0]?.body).toContain(
@@ -2279,7 +2279,7 @@ ${formatSyncMeta({ platform: 'gitlab', type: 'issue', id: 70 })}`,
         syncReplies: true,
       },
     })
-    expect(authorlessMigrated).toBe(0)
+    expect(authorlessMigrated.migratedCount).toBe(0)
     expect(authorlessUpdates).not.toHaveBeenCalled()
 
     // 4. Bipartite collision checks: /close vs \/close (even if one is claimed) and raw+escaped target notes in either order both fail closed
@@ -2324,7 +2324,7 @@ ${formatSyncMeta({ platform: 'gitlab', type: 'issue', id: 70 })}`,
       targetPlatform: 'gitlab',
       commentSyncOptions: inlineOpts,
     })
-    expect(slashCollision).toBe(0)
+    expect(slashCollision.migratedCount).toBe(0)
     expect(collisionUpdates).not.toHaveBeenCalled()
 
     for (const order of [
@@ -2359,7 +2359,7 @@ ${formatSyncMeta({ platform: 'gitlab', type: 'issue', id: 70 })}`,
         targetPlatform: 'gitlab',
         commentSyncOptions: inlineOpts,
       })
-      expect(migratedCount).toBe(0)
+      expect(migratedCount.migratedCount).toBe(0)
       expect(orderUpdates).not.toHaveBeenCalled()
     }
   })
@@ -2663,5 +2663,300 @@ ${formatSyncMeta({ platform: 'gitlab', type: 'issue', id: 70 })}`,
 
     await syncPRCommentsOnly(glClient, ghClient)
     expect(postedPRTargets).toEqual([204, 206])
+  })
+  test('migrateLegacyComments joint conflict graph quarantines connected components across directions, URL/marker collisions, prose IDs, failed stamps, and missing IDs', async () => {
+    const config = buildConfig({
+      ghIssues: true,
+      ghIssueComments: true,
+      glIssues: true,
+      glIssueComments: true,
+      ghPRs: true,
+      ghPRComments: true,
+      glPRs: true,
+      glPRComments: true,
+    })
+    const minimalOpts = {
+      enabled: true,
+      attribution: {
+        includeAuthor: true,
+        includeTimestamp: false,
+        includeSourceLink: false,
+        format: 'minimal' as const,
+      },
+      handleUpdates: true,
+      preserveFormatting: false,
+      syncReplies: true,
+    }
+    config.github.sync.issues.comments = { ...minimalOpts }
+    config.gitlab.sync.issues.comments = { ...minimalOpts }
+    config.github.sync.pullRequests.comments = { ...minimalOpts }
+    config.gitlab.sync.pullRequests.comments = { ...minimalOpts }
+
+    const ghClient = new GitHubClient(config, {
+      owner: 'octocat',
+      repo: 'hello-world',
+    })
+    const glClient = new GitLabClient(config, {
+      owner: 'octocat',
+      repo: 'hello-world',
+      projectId: 77,
+    })
+
+    // 1. Combined raw + escaped slash collision on both issues and PRs: neither stamped nor echoed in either direction
+    const ghCombined: Comment[] = [
+      { id: 10, author: 'alice', body: 'Details\n/close' },
+      { id: 11, author: 'alice', body: 'Details\n\\/close' },
+    ]
+    const glCombined: Comment[] = [
+      { id: 20, author: 'bot', body: 'Details\n/close\n\n— @alice' },
+      { id: 21, author: 'bot', body: 'Details\n\\/close\n\n— @alice' },
+    ]
+    const ghUpdates1 = mock(async () => {})
+    const glUpdates1 = mock(async () => {})
+    const ghCreates1 = mock(async () => {})
+    const glCreates1 = mock(async () => {})
+    ghClient.issue.updateIssueComment = ghUpdates1 as never
+    glClient.issues.updateIssueComment = glUpdates1 as never
+    ghClient.issue.createIssueComment = ghCreates1 as never
+    glClient.issues.createIssueComment = glCreates1 as never
+    ghClient.issue.fetchIssueCommentsStrict = mock(
+      async () => ghCombined,
+    ) as never
+    glClient.issues.fetchIssueCommentsStrict = mock(
+      async () => glCombined,
+    ) as never
+
+    await syncIssueComments(
+      ghClient,
+      glClient,
+      {
+        number: 1,
+        title: 'Slash collision',
+        body: '',
+        state: 'open',
+        comments: ghCombined,
+      } as Issue,
+      2,
+    )
+    await syncIssueComments(
+      glClient,
+      ghClient,
+      {
+        number: 2,
+        title: 'Slash collision',
+        body: '',
+        state: 'open',
+        comments: glCombined,
+      } as Issue,
+      1,
+    )
+    expect(ghUpdates1).not.toHaveBeenCalled()
+    expect(glUpdates1).not.toHaveBeenCalled()
+    expect(ghCreates1).not.toHaveBeenCalled()
+    expect(glCreates1).not.toHaveBeenCalled()
+
+    // Same combined collision on PRs in both directions
+    const ghPRUpdates = mock(async () => {})
+    const glPRUpdates = mock(async () => {})
+    const ghPRCreates = mock(async () => {})
+    const glPRCreates = mock(async () => {})
+    ghClient.pullRequest.updatePullRequestComment = ghPRUpdates as never
+    glClient.mergeRequest.updatePullRequestComment = glPRUpdates as never
+    ghClient.pullRequest.createPullRequestComment = ghPRCreates as never
+    glClient.mergeRequest.createPullRequestComment = glPRCreates as never
+    ghClient.pullRequest.fetchPullRequestCommentsStrict = mock(
+      async () => ghCombined,
+    ) as never
+    glClient.mergeRequest.fetchPullRequestCommentsStrict = mock(
+      async () => glCombined,
+    ) as never
+
+    await syncPRComments(
+      ghClient,
+      glClient,
+      {
+        number: 1,
+        title: 'Slash PR',
+        description: '',
+        state: 'open',
+        sourceBranch: 'feat',
+        targetBranch: 'main',
+        comments: ghCombined,
+      } as PullRequest,
+      2,
+    )
+    await syncPRComments(
+      glClient,
+      ghClient,
+      {
+        number: 2,
+        title: 'Slash PR',
+        description: '',
+        state: 'open',
+        sourceBranch: 'feat',
+        targetBranch: 'main',
+        comments: glCombined,
+      } as PullRequest,
+      1,
+    )
+    expect(ghPRUpdates).not.toHaveBeenCalled()
+    expect(glPRUpdates).not.toHaveBeenCalled()
+    expect(ghPRCreates).not.toHaveBeenCalled()
+    expect(glPRCreates).not.toHaveBeenCalled()
+
+    // 2. Cross-direction role conflict: GitLab #20 is mirror of GitHub #10 AND origin of GitHub #30
+    const crossGh: Comment[] = [
+      { id: 10, author: 'alice', body: 'Hi' },
+      { id: 30, author: 'carol', body: 'Hi\n\n— @alice\n\n— @bob' },
+    ]
+    const crossGl: Comment[] = [
+      { id: 20, author: 'bob', body: 'Hi\n\n— @alice' },
+    ]
+    const crossRes = await migrateLegacyComments({
+      source: ghClient,
+      target: glClient,
+      entityType: 'issue',
+      sourceEntityNumber: 1,
+      targetEntityNumber: 2,
+      sourceComments: crossGh,
+      targetComments: crossGl,
+      sourcePlatform: 'github',
+      targetPlatform: 'gitlab',
+      commentSyncOptions: minimalOpts,
+      reverseCommentSyncOptions: minimalOpts,
+    })
+    expect(crossRes.migratedCount).toBe(0)
+    expect(crossRes.quarantinedSourceIds).toEqual(new Set([10, 30]))
+    expect(crossRes.quarantinedTargetIds).toEqual(new Set([20]))
+
+    // 3. Duplicate URL claims and existing-marker + URL claim collision both fail closed & quarantine both endpoints
+    const dupUrlRes = await migrateLegacyComments({
+      source: ghClient,
+      target: glClient,
+      entityType: 'issue',
+      sourceEntityNumber: 1,
+      targetEntityNumber: 2,
+      sourceComments: [{ id: 10, author: 'alice', body: 'Hello' }],
+      targetComments: [
+        {
+          id: 20,
+          author: 'bot',
+          body: '**@alice** (GitHub): Hello [source](https://github.com/octocat/hello-world/issues/1#issuecomment-10)',
+        },
+        {
+          id: 21,
+          author: 'bot',
+          body: '**@alice** (GitHub): Hello [source](https://github.com/octocat/hello-world/issues/1#issuecomment-10)',
+        },
+      ],
+      sourcePlatform: 'github',
+      targetPlatform: 'gitlab',
+    })
+    expect(dupUrlRes.migratedCount).toBe(0)
+    expect(dupUrlRes.quarantinedSourceIds).toEqual(new Set([10]))
+    expect(dupUrlRes.quarantinedTargetIds).toEqual(new Set([20, 21]))
+
+    const markerPlusUrlRes = await migrateLegacyComments({
+      source: ghClient,
+      target: glClient,
+      entityType: 'issue',
+      sourceEntityNumber: 1,
+      targetEntityNumber: 2,
+      sourceComments: [{ id: 10, author: 'alice', body: 'Hello' }],
+      targetComments: [
+        {
+          id: 20,
+          author: 'bot',
+          body: `**@alice** (GitHub): Hello\n${formatSyncMeta({ platform: 'github', type: 'comment', id: 10 })}`,
+        },
+        {
+          id: 21,
+          author: 'bot',
+          body: '**@alice** (GitHub): Hello [source](https://github.com/octocat/hello-world/issues/1#issuecomment-10)',
+        },
+      ],
+      sourcePlatform: 'github',
+      targetPlatform: 'gitlab',
+    })
+    expect(markerPlusUrlRes.migratedCount).toBe(0)
+    expect(markerPlusUrlRes.quarantinedSourceIds).toEqual(new Set([10]))
+    expect(markerPlusUrlRes.quarantinedTargetIds).toEqual(new Set([20, 21]))
+
+    // 4. Bare prose mentioning issuecomment-10 is NOT treated as a URL claim
+    const proseUpdates = mock(async () => {})
+    glClient.issues.updateIssueComment = proseUpdates as never
+    const proseRes = await migrateLegacyComments({
+      source: ghClient,
+      target: glClient,
+      entityType: 'issue',
+      sourceEntityNumber: 1,
+      targetEntityNumber: 2,
+      sourceComments: [
+        { id: 10, author: 'alice', body: 'See issuecomment-10 in logs' },
+      ],
+      targetComments: [
+        {
+          id: 20,
+          author: 'bot',
+          body: '**@alice** (GitHub): See issuecomment-10 in logs',
+        },
+      ],
+      sourcePlatform: 'github',
+      targetPlatform: 'gitlab',
+    })
+    expect(proseRes.migratedCount).toBe(0)
+    expect(proseUpdates).not.toHaveBeenCalled()
+
+    // 5. Failed stamp leaves in-memory comment.body truthful and quarantines both endpoints so writer does not duplicate
+    const failGh: Comment[] = [
+      { id: 40, author: 'alice', body: 'Persist fail test' },
+    ]
+    const failGl: Comment[] = [
+      {
+        id: 50,
+        author: 'bot',
+        body: 'Persist fail test\n\n— @alice',
+      },
+    ]
+    const failCreates = mock(async () => {})
+    glClient.issues.updateIssueComment = mock(async () => {
+      throw new Error('500 Internal Server Error')
+    }) as never
+    glClient.issues.createIssueComment = failCreates as never
+    glClient.issues.fetchIssueCommentsStrict = mock(async () => failGl) as never
+
+    await syncIssueComments(
+      ghClient,
+      glClient,
+      {
+        number: 1,
+        title: 'Fail stamp',
+        body: '',
+        state: 'open',
+        comments: failGh,
+      } as Issue,
+      2,
+    )
+    expect(failGl[0]!.body).toBe('Persist fail test\n\n— @alice')
+    expect(failCreates).not.toHaveBeenCalled()
+
+    // 6. Conflicted comment missing a numeric ID sets skipSync=true and skips entity comment sync
+    const missingIdRes = await migrateLegacyComments({
+      source: ghClient,
+      target: glClient,
+      entityType: 'issue',
+      sourceEntityNumber: 1,
+      targetEntityNumber: 2,
+      sourceComments: [{ id: 10, author: 'alice', body: 'Dup' }],
+      targetComments: [
+        { author: 'bot', body: 'Dup\n\n— @alice' },
+        { id: 21, author: 'bot', body: 'Dup\n\n— @alice' },
+      ],
+      sourcePlatform: 'github',
+      targetPlatform: 'gitlab',
+      commentSyncOptions: minimalOpts,
+    })
+    expect(missingIdRes.skipSync).toBe(true)
+    expect(missingIdRes.migratedCount).toBe(0)
   })
 })
