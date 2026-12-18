@@ -93,6 +93,14 @@ export function compareIssues(
   )
 
   for (const sourceIssue of sourceIssues) {
+    if (sourceIssue.confidential) {
+      comparisons.push({
+        sourceIssue,
+        action: 'skip',
+      })
+      continue
+    }
+
     const targetIssue = findMatchingTargetIssue(
       sourceIssue,
       targetIssues,
@@ -122,6 +130,15 @@ export function compareIssues(
       comparisons.push({
         sourceIssue,
         action: 'create',
+      })
+      continue
+    }
+
+    if (targetIssue.confidential) {
+      comparisons.push({
+        sourceIssue,
+        targetIssue,
+        action: 'skip',
       })
       continue
     }
@@ -383,6 +400,7 @@ export async function syncIssueCommentsOnly(
 
   const targetBySourceId = new Map<number, Issue>()
   const ambiguousSourceIds = new Set<number>()
+  const contestedTargetNumbers = new Set<number>()
   const targetByNumber = new Map<number, Issue>()
   for (const targetIssue of targetIssues) {
     if (targetIssue.number !== undefined) {
@@ -390,8 +408,15 @@ export async function syncIssueCommentsOnly(
     }
     const metas = extractAllSyncMeta(targetIssue.body)
     if (metas.length > 1) {
+      if (targetIssue.number !== undefined) {
+        contestedTargetNumbers.add(targetIssue.number)
+      }
       for (const meta of metas) {
         if (meta.type === 'issue' && meta.platform === sourcePlatform) {
+          const existing = targetBySourceId.get(meta.id)
+          if (existing?.number !== undefined) {
+            contestedTargetNumbers.add(existing.number)
+          }
           targetBySourceId.delete(meta.id)
           ambiguousSourceIds.add(meta.id)
         }
@@ -400,9 +425,19 @@ export async function syncIssueCommentsOnly(
       const meta = metas[0]!
       if (meta.type === 'issue' && meta.platform === sourcePlatform) {
         if (ambiguousSourceIds.has(meta.id)) {
+          if (targetIssue.number !== undefined) {
+            contestedTargetNumbers.add(targetIssue.number)
+          }
           continue
         }
         if (targetBySourceId.has(meta.id)) {
+          const firstTarget = targetBySourceId.get(meta.id)
+          if (firstTarget?.number !== undefined) {
+            contestedTargetNumbers.add(firstTarget.number)
+          }
+          if (targetIssue.number !== undefined) {
+            contestedTargetNumbers.add(targetIssue.number)
+          }
           targetBySourceId.delete(meta.id)
           ambiguousSourceIds.add(meta.id)
         } else {
@@ -431,6 +466,7 @@ export async function syncIssueCommentsOnly(
 
   for (const sourceIssue of sourceIssues) {
     const claimedTargets = new Set<number>()
+    const eligibleTargets = new Set<number>()
 
     if (sourceIssue.number !== undefined) {
       const forwardCandidate = targetBySourceId.get(sourceIssue.number)
@@ -439,6 +475,7 @@ export async function syncIssueCommentsOnly(
         isCorroboratedIssuePair(sourceIssue, forwardCandidate)
       ) {
         claimedTargets.add(forwardCandidate.number)
+        eligibleTargets.add(forwardCandidate.number)
       }
     }
 
@@ -453,6 +490,16 @@ export async function syncIssueCommentsOnly(
         isCorroboratedIssuePair(sourceIssue, reverseCandidate)
       ) {
         claimedTargets.add(reverseCandidate.number)
+        const isAmbiguousSource =
+          sourceIssue.number !== undefined &&
+          ambiguousSourceIds.has(sourceIssue.number)
+        if (
+          !isAmbiguousSource &&
+          !contestedTargetNumbers.has(reverseCandidate.number) &&
+          !hasAnySyncMeta(reverseCandidate.body)
+        ) {
+          eligibleTargets.add(reverseCandidate.number)
+        }
       }
     }
 
@@ -463,8 +510,8 @@ export async function syncIssueCommentsOnly(
       )
     }
 
-    if (claimedTargets.size === 1) {
-      const [targetNumber] = claimedTargets
+    if (claimedTargets.size === 1 && eligibleTargets.size === 1) {
+      const [targetNumber] = eligibleTargets
       resolvedPairs.push({ sourceIssue, targetNumber: targetNumber! })
     }
   }
@@ -480,7 +527,11 @@ export async function syncIssueCommentsOnly(
   try {
     for (const sourceIssue of sourceIssues) {
       try {
-        if (!sourceIssue.comments || sourceIssue.comments.length === 0) {
+        if (
+          sourceIssue.confidential ||
+          !sourceIssue.comments ||
+          sourceIssue.comments.length === 0
+        ) {
           continue
         }
 
@@ -544,7 +595,11 @@ export async function syncIssueComments(
   targetIssueNumber: number,
   options?: { isNewTarget?: boolean },
 ): Promise<void> {
-  if (!sourceIssue.comments || sourceIssue.comments.length === 0) {
+  if (
+    sourceIssue.confidential ||
+    !sourceIssue.comments ||
+    sourceIssue.comments.length === 0
+  ) {
     return
   }
 
@@ -556,6 +611,11 @@ export async function syncIssueComments(
     source.config,
     'issues',
     sourcePlatform,
+  )
+  const reverseCommentSyncOptions = getCommentSyncOptions(
+    target.config,
+    'issues',
+    targetPlatform,
   )
 
   if (!commentSyncOptions.enabled) {
@@ -578,6 +638,7 @@ export async function syncIssueComments(
       sourcePlatform,
       targetPlatform,
       commentSyncOptions,
+      reverseCommentSyncOptions,
     })
 
     // Filter out comments that were already synced from another platform (prevents echo loops)

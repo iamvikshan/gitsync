@@ -353,6 +353,7 @@ export async function syncPRCommentsOnly(
 
   const targetBySourceId = new Map<number, PullRequest>()
   const ambiguousSourceIds = new Set<number>()
+  const contestedTargetNumbers = new Set<number>()
   const targetByNumber = new Map<number, PullRequest>()
   for (const targetPR of targetPRs) {
     if (targetPR.number !== undefined) {
@@ -360,8 +361,15 @@ export async function syncPRCommentsOnly(
     }
     const metas = extractAllSyncMeta(targetPR.description)
     if (metas.length > 1) {
+      if (targetPR.number !== undefined) {
+        contestedTargetNumbers.add(targetPR.number)
+      }
       for (const meta of metas) {
         if (meta.type === 'pr' && meta.platform === sourcePlatform) {
+          const existing = targetBySourceId.get(meta.id)
+          if (existing?.number !== undefined) {
+            contestedTargetNumbers.add(existing.number)
+          }
           targetBySourceId.delete(meta.id)
           ambiguousSourceIds.add(meta.id)
         }
@@ -370,9 +378,19 @@ export async function syncPRCommentsOnly(
       const meta = metas[0]!
       if (meta.type === 'pr' && meta.platform === sourcePlatform) {
         if (ambiguousSourceIds.has(meta.id)) {
+          if (targetPR.number !== undefined) {
+            contestedTargetNumbers.add(targetPR.number)
+          }
           continue
         }
         if (targetBySourceId.has(meta.id)) {
+          const firstTarget = targetBySourceId.get(meta.id)
+          if (firstTarget?.number !== undefined) {
+            contestedTargetNumbers.add(firstTarget.number)
+          }
+          if (targetPR.number !== undefined) {
+            contestedTargetNumbers.add(targetPR.number)
+          }
           targetBySourceId.delete(meta.id)
           ambiguousSourceIds.add(meta.id)
         } else {
@@ -413,6 +431,7 @@ export async function syncPRCommentsOnly(
 
   for (const sourcePR of sourcePRs) {
     const claimedTargets = new Set<number>()
+    const eligibleTargets = new Set<number>()
 
     if (sourcePR.number !== undefined) {
       const forwardCandidate = targetBySourceId.get(sourcePR.number)
@@ -421,6 +440,7 @@ export async function syncPRCommentsOnly(
         isCorroboratedPRPair(sourcePR, forwardCandidate)
       ) {
         claimedTargets.add(forwardCandidate.number)
+        eligibleTargets.add(forwardCandidate.number)
       }
     }
 
@@ -432,6 +452,16 @@ export async function syncPRCommentsOnly(
         isCorroboratedPRPair(sourcePR, reverseCandidate)
       ) {
         claimedTargets.add(reverseCandidate.number)
+        const isAmbiguousSource =
+          sourcePR.number !== undefined &&
+          ambiguousSourceIds.has(sourcePR.number)
+        if (
+          !isAmbiguousSource &&
+          !contestedTargetNumbers.has(reverseCandidate.number) &&
+          !hasAnySyncMeta(reverseCandidate.description)
+        ) {
+          eligibleTargets.add(reverseCandidate.number)
+        }
       }
     }
 
@@ -442,8 +472,8 @@ export async function syncPRCommentsOnly(
       )
     }
 
-    if (claimedTargets.size === 1) {
-      const [targetNumber] = claimedTargets
+    if (claimedTargets.size === 1 && eligibleTargets.size === 1) {
+      const [targetNumber] = eligibleTargets
       resolvedPairs.push({ sourcePR, targetNumber: targetNumber! })
     }
   }
@@ -571,6 +601,11 @@ export async function syncPRComments(
     'pullRequests',
     sourcePlatform,
   )
+  const reverseCommentSyncOptions = getCommentSyncOptions(
+    target.config,
+    'pullRequests',
+    targetPlatform,
+  )
 
   if (!commentSyncOptions.enabled) {
     return
@@ -592,6 +627,7 @@ export async function syncPRComments(
       sourcePlatform,
       targetPlatform,
       commentSyncOptions,
+      reverseCommentSyncOptions,
     })
 
     const nativeComments = sourcePR.comments.filter(

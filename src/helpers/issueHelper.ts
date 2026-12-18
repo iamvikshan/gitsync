@@ -141,9 +141,10 @@ export class IssueHelper {
 
       const processedIssues = await Promise.all(
         issues.map(async (issue: IssueSchema) => {
+          const confidential = issue.confidential !== false
           let comments: Comment[] = []
 
-          if (shouldFetchComments) {
+          if (shouldFetchComments && !confidential) {
             comments = await this.fetchGitLabIssueComments(
               projectId,
               issue.iid,
@@ -160,6 +161,7 @@ export class IssueHelper {
               | 'open'
               | 'closed',
             comments,
+            confidential,
           }
         }),
       )

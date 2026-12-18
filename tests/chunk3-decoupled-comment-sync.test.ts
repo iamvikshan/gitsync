@@ -4,9 +4,20 @@ import {
   buildSocialOperations,
   executeSocialOperations,
 } from '../src/sync/socialSync'
-import { compareIssues, syncIssueCommentsOnly } from '../src/sync/issueSync'
-import { syncPRCommentsOnly, syncPullRequests } from '../src/sync/prSync'
-import { migrateLegacyComments } from '../src/migrate/v1ToV2'
+import {
+  compareIssues,
+  syncIssueComments,
+  syncIssueCommentsOnly,
+} from '../src/sync/issueSync'
+import {
+  syncPRComments,
+  syncPRCommentsOnly,
+  syncPullRequests,
+} from '../src/sync/prSync'
+import {
+  migrateLegacyComments,
+  migrateLegacyIssues,
+} from '../src/migrate/v1ToV2'
 import { validateConfig } from '../src/handlers/validator/configValidator'
 import { TokenManager } from '../src/handlers/validator/tokenManager'
 import { PermissionValidator } from '../src/handlers/validator/permValidator'
@@ -1130,6 +1141,7 @@ ${formatSyncMeta({ platform: 'gitlab', type: 'issue', id: 70 })}`,
               description: 'desc',
               labels: [],
               state: 'opened',
+              confidential: false,
             },
           ]),
         },
@@ -1858,5 +1870,798 @@ ${formatSyncMeta({ platform: 'gitlab', type: 'issue', id: 70 })}`,
       minimalOpts,
     )
     expect(safeMinimal).toBe('\\/example value\n\n— @alice')
+  })
+
+  test('confidential GitLab issues fail closed across fetch, entity compare, legacy migration, and comment-only claim counting', async () => {
+    const config = buildConfig({
+      ghIssues: true,
+      ghIssueComments: true,
+      glIssues: true,
+      glIssueComments: true,
+    })
+    const ghClient = new GitHubClient(config, {
+      owner: 'octocat',
+      repo: 'hello-world',
+    })
+    const glClient = new GitLabClient(config, {
+      owner: 'gl-user',
+      repo: 'hello-world',
+    })
+
+    // 1. syncGitLabIssues fails closed when confidential is true or omitted, skipping note fetches
+    const notesAll = mock(async (_projectId: number, iid: number) => [
+      {
+        id: iid * 10,
+        body: `note on ${iid}`,
+        system: false,
+        internal: false,
+        author: { username: 'alice' },
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      },
+    ])
+    const glHelper = new IssueHelper(
+      {
+        Issues: {
+          all: mock(async () => [
+            {
+              iid: 1,
+              title: 'Public',
+              description: 'public',
+              labels: [],
+              state: 'opened',
+              confidential: false,
+            },
+            {
+              iid: 2,
+              title: 'Confidential',
+              description: 'secret',
+              labels: [],
+              state: 'opened',
+              confidential: true,
+            },
+            {
+              iid: 3,
+              title: 'Missing Flag',
+              description: 'unknown',
+              labels: [],
+              state: 'opened',
+            },
+          ]),
+        },
+        IssueNotes: { all: notesAll },
+      } as never,
+      'gitlab',
+      { owner: 'gl-user', repo: 'hello-world' },
+      config,
+      async () => 42,
+      async () => 'https://gitlab.com/gl-user/hello-world',
+    )
+    const fetched = await glHelper.syncIssues()
+    expect(fetched.map(i => i.confidential)).toEqual([false, true, true])
+    expect(notesAll).toHaveBeenCalledTimes(1)
+    expect(fetched[0]?.comments).toHaveLength(1)
+    expect(fetched[1]?.comments).toEqual([])
+    expect(fetched[2]?.comments).toEqual([])
+
+    // 2. compareIssues skips confidential source (GL -> GH) and skips updating confidential target (GH -> GL) without duplicating
+    const glToGh = compareIssues(
+      [
+        {
+          number: 2,
+          title: 'Secret GL',
+          body: 'secret',
+          labels: [],
+          state: 'open',
+          confidential: true,
+        },
+      ],
+      [],
+      'gitlab',
+      'github',
+    )
+    expect(glToGh[0]?.action).toBe('skip')
+    expect(glToGh[0]?.targetIssue).toBeUndefined()
+
+    const ghToGl = compareIssues(
+      [
+        {
+          number: 10,
+          title: 'Updated Public Title',
+          body: 'updated public body',
+          labels: [],
+          state: 'open',
+        },
+      ],
+      [
+        {
+          number: 20,
+          title: 'Confidential GL Copy',
+          body: `secret notes\n${formatSyncMeta({ platform: 'github', type: 'issue', id: 10 })}`,
+          labels: [],
+          state: 'open',
+          confidential: true,
+        },
+      ],
+      'github',
+      'gitlab',
+    )
+    expect(ghToGl[0]?.action).toBe('skip')
+    expect(ghToGl[0]?.targetIssue?.number).toBe(20)
+
+    // 3. migrateLegacyIssues skips confidential target issues and skips migrating from confidential origin issues
+    const ghUpdateIssue = mock(async () => {})
+    const glUpdateIssue = mock(async () => {})
+    ghClient.updateIssue = ghUpdateIssue as never
+    glClient.updateIssue = glUpdateIssue as never
+
+    const legacyMigrated = await migrateLegacyIssues({
+      source: glClient,
+      target: ghClient,
+      sourceIssues: [
+        {
+          number: 5,
+          title: 'Confidential Origin',
+          body: 'secret',
+          labels: [],
+          state: 'open',
+          confidential: true,
+        },
+      ],
+      targetIssues: [
+        {
+          number: 50,
+          title: 'Legacy GH Copy',
+          body: 'old body\n\n---\n**Synced from GitLab**\n- **Original Issue**: [Confidential Origin](https://gitlab.com/gl-user/hello-world/-/issues/5)',
+          labels: [],
+          state: 'open',
+        },
+      ],
+      sourcePlatform: 'gitlab',
+      targetPlatform: 'github',
+      allowReverseMeta: true,
+      formatV2Body: async (_client, cleanBody) => cleanBody,
+    })
+    expect(legacyMigrated).toBe(0)
+    expect(ghUpdateIssue).not.toHaveBeenCalled()
+    expect(glUpdateIssue).not.toHaveBeenCalled()
+
+    // 4. syncIssueCommentsOnly keeps confidential GL source in claim counting (blocking public peer) and skips writing confidential comments
+    const ghCreateComment = mock(async () => {})
+    ghClient.issue.createIssueComment = ghCreateComment as never
+    ghClient.issue.fetchIssueCommentsStrict = mock(async () => []) as never
+
+    glClient.syncIssues = mock(async () => [
+      {
+        number: 101,
+        title: 'Shared Confidential',
+        body: formatSyncMeta({ platform: 'github', type: 'issue', id: 70 }),
+        labels: [],
+        state: 'open' as const,
+        confidential: true,
+        comments: [{ id: 1, body: 'secret note', author: 'sec' }],
+      },
+      {
+        number: 102,
+        title: 'Shared Confidential',
+        body: formatSyncMeta({ platform: 'github', type: 'issue', id: 70 }),
+        labels: [],
+        state: 'open' as const,
+        confidential: false,
+        comments: [
+          {
+            id: 2,
+            body: 'public peer blocked by confidential claim',
+            author: 'dev',
+          },
+        ],
+      },
+      {
+        number: 103,
+        title: 'Unique Confidential',
+        body: formatSyncMeta({ platform: 'github', type: 'issue', id: 71 }),
+        labels: [],
+        state: 'open' as const,
+        confidential: true,
+        comments: [{ id: 3, body: 'must never mirror to GH', author: 'sec' }],
+      },
+    ])
+    ghClient.syncIssues = mock(async () => [
+      {
+        number: 70,
+        title: 'Shared Confidential',
+        body: 'orig 70',
+        labels: [],
+        state: 'open' as const,
+        comments: [],
+      },
+      {
+        number: 71,
+        title: 'Unique Confidential',
+        body: 'orig 71',
+        labels: [],
+        state: 'open' as const,
+        comments: [],
+      },
+    ])
+
+    await syncIssueCommentsOnly(glClient, ghClient)
+    expect(ghCreateComment).not.toHaveBeenCalled()
+
+    // 5. GitHub -> GitLab deduplication still fetches target comments on confidential GitLab targets
+    const glFetchTargetComments = mock(async () => [
+      {
+        id: 900,
+        author: 'bot',
+        body: `existing\n${formatSyncMeta({ platform: 'github', type: 'comment', id: 501 })}`,
+      },
+    ])
+    const glCreateComment = mock(async () => {})
+    glClient.issues.fetchIssueCommentsStrict = glFetchTargetComments as never
+    glClient.issues.createIssueComment = glCreateComment as never
+    glClient.issues.updateIssueComment = mock(async () => {}) as never
+
+    await syncIssueComments(
+      ghClient,
+      glClient,
+      {
+        number: 10,
+        title: 'Public GH',
+        body: 'public',
+        labels: [],
+        state: 'open',
+        comments: [{ id: 501, author: 'alice', body: 'already mirrored' }],
+      },
+      20,
+    )
+    expect(glFetchTargetComments).toHaveBeenCalledTimes(1)
+    expect(glCreateComment).not.toHaveBeenCalled()
+  })
+
+  test('link-free minimal comment migration prevents reverse echo loops for attributed minimal while failing closed on authorless LGTM and slash collisions', async () => {
+    const config = buildConfig({
+      ghIssues: true,
+      ghIssueComments: false, // disabled forward direction still supplies attribution format for reverse migration
+      glIssues: false,
+      glIssueComments: true,
+      ghPRs: true,
+      ghPRComments: false,
+      glPRs: false,
+      glPRComments: true,
+    })
+    config.github.sync!.issues.comments!.attribution = {
+      includeAuthor: true,
+      includeTimestamp: false,
+      includeSourceLink: false,
+      format: 'minimal',
+    }
+    config.gitlab.sync!.issues.comments!.attribution = {
+      includeAuthor: true,
+      includeTimestamp: false,
+      includeSourceLink: false,
+      format: 'minimal',
+    }
+    config.github.sync!.pullRequests.comments!.attribution = {
+      includeAuthor: true,
+      includeTimestamp: false,
+      includeSourceLink: false,
+      format: 'minimal',
+    }
+    config.gitlab.sync!.pullRequests.comments!.attribution = {
+      includeAuthor: true,
+      includeTimestamp: false,
+      includeSourceLink: false,
+      format: 'minimal',
+    }
+
+    const ghClient = new GitHubClient(config, {
+      owner: 'octocat',
+      repo: 'hello-world',
+    })
+    const glClient = new GitLabClient(config, {
+      owner: 'gl-user',
+      repo: 'hello-world',
+    })
+
+    // 1. Reverse sync (GL -> GH) on issues: legacy minimal copy on GL gets stamped and does NOT echo back to GH
+    const glIssueUpdates: Array<{ id: number; body: string }> = []
+    const ghIssueCreates: string[] = []
+    glClient.issues.updateIssueComment = mock(
+      async (_issueId: number, commentId: number, body: string) => {
+        glIssueUpdates.push({ id: commentId, body })
+      },
+    ) as never
+    ghClient.issue.fetchIssueCommentsStrict = mock(async () => [
+      {
+        id: 101,
+        author: 'alice',
+        body: 'Original from GitHub (see issuecomment-999)',
+      },
+    ]) as never
+    ghClient.issue.createIssueComment = mock(
+      async (_issueId: number, body: string) => {
+        ghIssueCreates.push(body)
+      },
+    ) as never
+
+    await syncIssueComments(
+      glClient,
+      ghClient,
+      {
+        number: 5,
+        title: 'Minimal Issue',
+        body: formatSyncMeta({ platform: 'github', type: 'issue', id: 10 }),
+        labels: [],
+        state: 'open',
+        comments: [
+          {
+            id: 201,
+            author: 'bot',
+            body: 'Original from GitHub (see issuecomment-999)\n\n— @alice',
+          },
+          { id: 202, author: 'bob', body: 'Native GitLab reply' },
+        ],
+      },
+      10,
+    )
+    expect(glIssueUpdates).toHaveLength(1)
+    expect(glIssueUpdates[0]?.id).toBe(201)
+    expect(glIssueUpdates[0]?.body).toContain(
+      formatSyncMeta({ platform: 'github', type: 'comment', id: 101 }),
+    )
+    expect(ghIssueCreates).toHaveLength(1)
+    expect(ghIssueCreates[0]).toContain('Native GitLab reply')
+    expect(ghIssueCreates[0]).not.toContain('Original from GitHub')
+
+    // 2. Same migration-to-reverse-sync flow on PRs
+    const glPRUpdates: Array<{ id: number; body: string }> = []
+    const ghPRCreates: string[] = []
+    glClient.mergeRequest.updatePullRequestComment = mock(
+      async (_prId: number, commentId: number, body: string) => {
+        glPRUpdates.push({ id: commentId, body })
+      },
+    ) as never
+    ghClient.pullRequest.fetchPullRequestCommentsStrict = mock(async () => [
+      { id: 301, author: 'alice', body: 'Original PR comment' },
+    ]) as never
+    ghClient.pullRequest.createPullRequestComment = mock(
+      async (_prId: number, body: string) => {
+        ghPRCreates.push(body)
+      },
+    ) as never
+
+    await syncPRComments(
+      glClient,
+      ghClient,
+      {
+        number: 6,
+        title: 'Minimal PR',
+        description: formatSyncMeta({ platform: 'github', type: 'pr', id: 11 }),
+        sourceBranch: 'feat',
+        targetBranch: 'main',
+        labels: [],
+        state: 'open',
+        comments: [
+          { id: 401, author: 'bot', body: 'Original PR comment\n\n— @alice' },
+          { id: 402, author: 'bob', body: 'Native GitLab MR reply' },
+        ],
+      },
+      11,
+    )
+    expect(glPRUpdates).toHaveLength(1)
+    expect(glPRUpdates[0]?.id).toBe(401)
+    expect(ghPRCreates).toHaveLength(1)
+    expect(ghPRCreates[0]).toContain('Native GitLab MR reply')
+
+    // 3. Authorless minimal (`includeAuthor: false`): identical raw "LGTM" is NOT stamped
+    const authorlessUpdates = mock(async () => {})
+    glClient.issues.updateIssueComment = authorlessUpdates as never
+    const authorlessMigrated = await migrateLegacyComments({
+      source: ghClient,
+      target: glClient,
+      entityType: 'issue',
+      sourceEntityNumber: 1,
+      targetEntityNumber: 2,
+      sourceComments: [{ id: 1, author: 'alice', body: 'LGTM' }],
+      targetComments: [{ id: 2, author: 'bob', body: 'LGTM' }],
+      sourcePlatform: 'github',
+      targetPlatform: 'gitlab',
+      commentSyncOptions: {
+        enabled: true,
+        attribution: {
+          includeAuthor: false,
+          includeTimestamp: false,
+          includeSourceLink: false,
+          format: 'minimal',
+        },
+        handleUpdates: true,
+        preserveFormatting: false,
+        syncReplies: true,
+      },
+    })
+    expect(authorlessMigrated).toBe(0)
+    expect(authorlessUpdates).not.toHaveBeenCalled()
+
+    // 4. Bipartite collision checks: /close vs \/close (even if one is claimed) and raw+escaped target notes in either order both fail closed
+    const inlineOpts = {
+      enabled: true,
+      attribution: {
+        includeAuthor: true,
+        includeTimestamp: false,
+        includeSourceLink: false,
+        format: 'inline' as const,
+      },
+      handleUpdates: true,
+      preserveFormatting: false,
+      syncReplies: true,
+    }
+    const collisionUpdates = mock(async () => {})
+    glClient.issues.updateIssueComment = collisionUpdates as never
+
+    const slashCollision = await migrateLegacyComments({
+      source: ghClient,
+      target: glClient,
+      entityType: 'issue',
+      sourceEntityNumber: 1,
+      targetEntityNumber: 2,
+      sourceComments: [
+        { id: 10, author: 'alice', body: 'Details\n/close' },
+        { id: 11, author: 'alice', body: 'Details\n\\/close' },
+      ],
+      targetComments: [
+        {
+          id: 20,
+          author: 'bot',
+          body: `**@alice** (GitHub): Details\n\\/close\n${formatSyncMeta({ platform: 'github', type: 'comment', id: 11 })}`,
+        },
+        {
+          id: 21,
+          author: 'bot',
+          body: '**@alice** (GitHub): Details\n\\/close',
+        },
+      ],
+      sourcePlatform: 'github',
+      targetPlatform: 'gitlab',
+      commentSyncOptions: inlineOpts,
+    })
+    expect(slashCollision).toBe(0)
+    expect(collisionUpdates).not.toHaveBeenCalled()
+
+    for (const order of [
+      [
+        { id: 30, author: 'bot', body: '**@alice** (GitHub): Details\n/close' },
+        {
+          id: 31,
+          author: 'bot',
+          body: '**@alice** (GitHub): Details\n\\/close',
+        },
+      ],
+      [
+        {
+          id: 31,
+          author: 'bot',
+          body: '**@alice** (GitHub): Details\n\\/close',
+        },
+        { id: 30, author: 'bot', body: '**@alice** (GitHub): Details\n/close' },
+      ],
+    ]) {
+      const orderUpdates = mock(async () => {})
+      glClient.issues.updateIssueComment = orderUpdates as never
+      const migratedCount = await migrateLegacyComments({
+        source: ghClient,
+        target: glClient,
+        entityType: 'issue',
+        sourceEntityNumber: 1,
+        targetEntityNumber: 2,
+        sourceComments: [{ id: 10, author: 'alice', body: 'Details\n/close' }],
+        targetComments: order,
+        sourcePlatform: 'github',
+        targetPlatform: 'gitlab',
+        commentSyncOptions: inlineOpts,
+      })
+      expect(migratedCount).toBe(0)
+      expect(orderUpdates).not.toHaveBeenCalled()
+    }
+  })
+
+  test('syncIssueCommentsOnly and syncPRCommentsOnly reject marked/contested reverse targets and ambiguous sources while preserving reciprocal markers and code-fenced examples', async () => {
+    const config = buildConfig({
+      ghIssues: true,
+      ghIssueComments: true,
+      glIssues: false,
+      glIssueComments: true,
+      ghPRs: true,
+      ghPRComments: true,
+      glPRs: false,
+      glPRComments: true,
+    })
+    const ghClient = new GitHubClient(config, {
+      owner: 'octocat',
+      repo: 'hello-world',
+    })
+    const glClient = new GitLabClient(config, {
+      owner: 'gl-user',
+      repo: 'hello-world',
+    })
+
+    glClient.syncIssues = mock(async () => [
+      {
+        number: 1,
+        title: 'Stale Marked Target',
+        body: formatSyncMeta({ platform: 'github', type: 'issue', id: 100 }),
+        labels: [],
+        state: 'open' as const,
+        comments: [{ id: 1, body: 'must not post to 100', author: 'a' }],
+      },
+      {
+        number: 2,
+        title: 'Ambiguous Forward Source',
+        body: formatSyncMeta({ platform: 'github', type: 'issue', id: 103 }),
+        labels: [],
+        state: 'open' as const,
+        comments: [{ id: 2, body: 'must not post to 103', author: 'a' }],
+      },
+      {
+        number: 3,
+        title: 'Contested Target Claim',
+        body: formatSyncMeta({ platform: 'github', type: 'issue', id: 101 }),
+        labels: [],
+        state: 'open' as const,
+        comments: [{ id: 3, body: 'must not post to 101', author: 'a' }],
+      },
+      {
+        number: 4,
+        title: 'Ambiguous Forward Source',
+        body: formatSyncMeta({ platform: 'github', type: 'issue', id: 103 }),
+        labels: [],
+        state: 'open' as const,
+        comments: [{ id: 4, body: 'blocked by #2 claim on 103', author: 'a' }],
+      },
+      {
+        number: 5,
+        title: 'Reciprocal Issue',
+        body: formatSyncMeta({ platform: 'github', type: 'issue', id: 104 }),
+        labels: [],
+        state: 'open' as const,
+        comments: [{ id: 5, body: 'reciprocal issue comment', author: 'a' }],
+      },
+      {
+        number: 6,
+        title: 'Unrelated Marker Type',
+        body: formatSyncMeta({ platform: 'github', type: 'issue', id: 105 }),
+        labels: [],
+        state: 'open' as const,
+        comments: [{ id: 6, body: 'must not post to 105', author: 'a' }],
+      },
+      {
+        number: 7,
+        title: 'Code Fence Marker',
+        body: formatSyncMeta({ platform: 'github', type: 'issue', id: 106 }),
+        labels: [],
+        state: 'open' as const,
+        comments: [{ id: 7, body: 'code fence issue comment', author: 'a' }],
+      },
+    ])
+
+    ghClient.syncIssues = mock(async () => [
+      {
+        number: 100,
+        title: 'Stale Marked Target',
+        body: formatSyncMeta({ platform: 'gitlab', type: 'issue', id: 999 }),
+        labels: [],
+        state: 'open' as const,
+        comments: [],
+      },
+      {
+        number: 101,
+        title: 'Contested Target Claim',
+        body: formatSyncMeta({ platform: 'gitlab', type: 'issue', id: 2 }),
+        labels: [],
+        state: 'open' as const,
+        comments: [],
+      },
+      {
+        number: 102,
+        title: 'Duplicate Target',
+        body: formatSyncMeta({ platform: 'gitlab', type: 'issue', id: 2 }),
+        labels: [],
+        state: 'open' as const,
+        comments: [],
+      },
+      {
+        number: 103,
+        title: 'Ambiguous Forward Source',
+        body: 'unmarked 103',
+        labels: [],
+        state: 'open' as const,
+        comments: [],
+      },
+      {
+        number: 104,
+        title: 'Reciprocal Issue',
+        body: formatSyncMeta({ platform: 'gitlab', type: 'issue', id: 5 }),
+        labels: [],
+        state: 'open' as const,
+        comments: [],
+      },
+      {
+        number: 105,
+        title: 'Unrelated Marker Type',
+        body: formatSyncMeta({ platform: 'gitlab', type: 'comment', id: 77 }),
+        labels: [],
+        state: 'open' as const,
+        comments: [],
+      },
+      {
+        number: 106,
+        title: 'Code Fence Marker',
+        body: `example:\n\`\`\`md\n${formatSyncMeta({ platform: 'gitlab', type: 'issue', id: 888 })}\n\`\`\``,
+        labels: [],
+        state: 'open' as const,
+        comments: [],
+      },
+    ])
+
+    const postedIssueTargets: number[] = []
+    ghClient.issue.fetchIssueCommentsStrict = mock(async () => []) as never
+    ghClient.issue.createIssueComment = mock(async (num: number) => {
+      postedIssueTargets.push(num)
+    }) as never
+
+    await syncIssueCommentsOnly(glClient, ghClient)
+    expect(postedIssueTargets).toEqual([104, 106])
+
+    glClient.syncPullRequests = mock(async () => [
+      {
+        number: 1,
+        title: 'Stale Marked PR',
+        description: formatSyncMeta({
+          platform: 'github',
+          type: 'pr',
+          id: 200,
+        }),
+        sourceBranch: 'b1',
+        targetBranch: 'main',
+        labels: [],
+        state: 'open' as const,
+        comments: [{ id: 1, body: 'no', author: 'a' }],
+      },
+      {
+        number: 2,
+        title: 'Ambiguous PR Source',
+        description: formatSyncMeta({
+          platform: 'github',
+          type: 'pr',
+          id: 203,
+        }),
+        sourceBranch: 'b2',
+        targetBranch: 'main',
+        labels: [],
+        state: 'open' as const,
+        comments: [{ id: 2, body: 'no', author: 'a' }],
+      },
+      {
+        number: 3,
+        title: 'Contested PR Target',
+        description: formatSyncMeta({
+          platform: 'github',
+          type: 'pr',
+          id: 201,
+        }),
+        sourceBranch: 'b3',
+        targetBranch: 'main',
+        labels: [],
+        state: 'open' as const,
+        comments: [{ id: 3, body: 'no', author: 'a' }],
+      },
+      {
+        number: 5,
+        title: 'Reciprocal PR',
+        description: formatSyncMeta({
+          platform: 'github',
+          type: 'pr',
+          id: 204,
+        }),
+        sourceBranch: 'b5',
+        targetBranch: 'main',
+        labels: [],
+        state: 'open' as const,
+        comments: [{ id: 5, body: 'reciprocal pr comment', author: 'a' }],
+      },
+      {
+        number: 7,
+        title: 'Code Fence PR',
+        description: formatSyncMeta({
+          platform: 'github',
+          type: 'pr',
+          id: 206,
+        }),
+        sourceBranch: 'b7',
+        targetBranch: 'main',
+        labels: [],
+        state: 'open' as const,
+        comments: [{ id: 7, body: 'code fence pr comment', author: 'a' }],
+      },
+    ])
+
+    ghClient.syncPullRequests = mock(async () => [
+      {
+        number: 200,
+        title: 'Stale Marked PR',
+        description: formatSyncMeta({
+          platform: 'gitlab',
+          type: 'pr',
+          id: 999,
+        }),
+        sourceBranch: 'b1',
+        targetBranch: 'main',
+        labels: [],
+        state: 'open' as const,
+        comments: [],
+      },
+      {
+        number: 201,
+        title: 'Contested PR Target',
+        description: formatSyncMeta({ platform: 'gitlab', type: 'pr', id: 2 }),
+        sourceBranch: 'b3',
+        targetBranch: 'main',
+        labels: [],
+        state: 'open' as const,
+        comments: [],
+      },
+      {
+        number: 202,
+        title: 'Duplicate PR Target',
+        description: formatSyncMeta({ platform: 'gitlab', type: 'pr', id: 2 }),
+        sourceBranch: 'b2',
+        targetBranch: 'main',
+        labels: [],
+        state: 'open' as const,
+        comments: [],
+      },
+      {
+        number: 203,
+        title: 'Ambiguous PR Source',
+        description: 'unmarked 203',
+        sourceBranch: 'b2',
+        targetBranch: 'main',
+        labels: [],
+        state: 'open' as const,
+        comments: [],
+      },
+      {
+        number: 204,
+        title: 'Reciprocal PR',
+        description: formatSyncMeta({ platform: 'gitlab', type: 'pr', id: 5 }),
+        sourceBranch: 'b5',
+        targetBranch: 'main',
+        labels: [],
+        state: 'open' as const,
+        comments: [],
+      },
+      {
+        number: 206,
+        title: 'Code Fence PR',
+        description: `\`\`\`md\n${formatSyncMeta({ platform: 'gitlab', type: 'pr', id: 888 })}\n\`\`\``,
+        sourceBranch: 'b7',
+        targetBranch: 'main',
+        labels: [],
+        state: 'open' as const,
+        comments: [],
+      },
+    ])
+
+    const postedPRTargets: number[] = []
+    ghClient.pullRequest.fetchPullRequestCommentsStrict = mock(
+      async () => [],
+    ) as never
+    ghClient.pullRequest.createPullRequestComment = mock(
+      async (num: number) => {
+        postedPRTargets.push(num)
+      },
+    ) as never
+
+    await syncPRCommentsOnly(glClient, ghClient)
+    expect(postedPRTargets).toEqual([204, 206])
   })
 })
