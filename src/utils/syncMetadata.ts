@@ -335,28 +335,31 @@ export function wrapSyncFooter(footerContent: string): string {
   return `<!-- gitsync:footer -->\n${footerContent}\n<!-- /gitsync:footer -->`
 }
 
-export function parseSyncMeta(text: string): SyncMeta | null {
-  if (!text) return null
+/**
+ * Extracts all valid gitsync:meta lines outside markdown code blocks.
+ */
+export function extractAllSyncMeta(text: string): SyncMeta[] {
+  if (!text) return []
   const normalized = normalizeLineEndings(text)
   const masked = maskMarkdownCode(normalized)
+  const metas: SyncMeta[] = []
 
-  let matchedMeta: SyncMeta | null = null
-  let matchCount = 0
   for (const match of masked.matchAll(SYNC_META_LINE_GLOBAL_REGEX)) {
     const id = Number.parseInt(match[3]!, 10)
     if (!Number.isSafeInteger(id) || id <= 0) continue
-    matchCount++
-    if (matchCount > 1) {
-      return null
-    }
-    matchedMeta = {
+    metas.push({
       platform: match[1] as SyncPlatform,
       type: match[2] as SyncEntityType,
       id,
-    }
+    })
   }
 
-  return matchedMeta
+  return metas
+}
+
+export function parseSyncMeta(text: string): SyncMeta | null {
+  const metas = extractAllSyncMeta(text)
+  return metas.length === 1 ? metas[0]! : null
 }
 
 /**
@@ -364,19 +367,28 @@ export function parseSyncMeta(text: string): SyncMeta | null {
  * markdown code blocks, even when parseSyncMeta fails closed on duplicates.
  */
 export function hasAnySyncMeta(text: string, type?: SyncEntityType): boolean {
-  if (!text) return false
-  const normalized = normalizeLineEndings(text)
-  const masked = maskMarkdownCode(normalized)
+  const metas = extractAllSyncMeta(text)
+  return type ? metas.some(meta => meta.type === type) : metas.length > 0
+}
 
-  for (const match of masked.matchAll(SYNC_META_LINE_GLOBAL_REGEX)) {
-    const id = Number.parseInt(match[3]!, 10)
-    if (!Number.isSafeInteger(id) || id <= 0) continue
-    if (!type || match[2] === type) {
-      return true
-    }
-  }
-
-  return false
+/**
+ * Returns true if the text contains ambiguous (2+) valid gitsync:meta lines
+ * outside code blocks where at least one references the given entity.
+ */
+export function hasAmbiguousSyncMetaRef(
+  text: string,
+  platform: SyncPlatform | undefined,
+  type: SyncEntityType,
+  id: number,
+): boolean {
+  const metas = extractAllSyncMeta(text)
+  if (metas.length <= 1) return false
+  return metas.some(
+    meta =>
+      meta.type === type &&
+      meta.id === id &&
+      (!platform || meta.platform === platform),
+  )
 }
 
 export function hasSyncMeta(text: string, type?: SyncEntityType): boolean {

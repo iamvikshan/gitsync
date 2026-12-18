@@ -6,7 +6,9 @@ import { getCommentSyncOptions, CommentFormatter } from '../utils/commentUtils'
 import { LabelHelper } from '../utils/labelsUtils'
 import {
   closeUnclosedCodeFence,
+  extractAllSyncMeta,
   formatSyncMeta,
+  hasAmbiguousSyncMetaRef,
   hasAnySyncMeta,
   normalizeSyncedBody,
   parseSyncMeta,
@@ -209,9 +211,20 @@ export async function syncPullRequests(
         )
 
         if (!targetPR) {
+          const hasAmbiguousTarget =
+            sourcePR.number !== undefined &&
+            targetPRs.some(target =>
+              hasAmbiguousSyncMetaRef(
+                target.description,
+                sourcePlatform,
+                'pr',
+                sourcePR.number!,
+              ),
+            )
           if (
-            !parseSyncMeta(sourcePR.description) &&
-            hasAnySyncMeta(sourcePR.description, 'pr')
+            hasAmbiguousTarget ||
+            (!parseSyncMeta(sourcePR.description) &&
+              hasAnySyncMeta(sourcePR.description, 'pr'))
           ) {
             core.debug(
               `Skipping PR "${sourcePR.title}" due to ambiguous duplicate sync metadata`,
@@ -346,16 +359,26 @@ export async function syncPRCommentsOnly(
     if (targetPR.number !== undefined) {
       targetByNumber.set(targetPR.number, targetPR)
     }
-    const meta = parseSyncMeta(targetPR.description)
-    if (meta?.type === 'pr' && meta.platform === sourcePlatform) {
-      if (ambiguousSourceIds.has(meta.id)) {
-        continue
+    const metas = extractAllSyncMeta(targetPR.description)
+    if (metas.length > 1) {
+      for (const meta of metas) {
+        if (meta.type === 'pr' && meta.platform === sourcePlatform) {
+          targetBySourceId.delete(meta.id)
+          ambiguousSourceIds.add(meta.id)
+        }
       }
-      if (targetBySourceId.has(meta.id)) {
-        targetBySourceId.delete(meta.id)
-        ambiguousSourceIds.add(meta.id)
-      } else {
-        targetBySourceId.set(meta.id, targetPR)
+    } else if (metas.length === 1) {
+      const meta = metas[0]!
+      if (meta.type === 'pr' && meta.platform === sourcePlatform) {
+        if (ambiguousSourceIds.has(meta.id)) {
+          continue
+        }
+        if (targetBySourceId.has(meta.id)) {
+          targetBySourceId.delete(meta.id)
+          ambiguousSourceIds.add(meta.id)
+        } else {
+          targetBySourceId.set(meta.id, targetPR)
+        }
       }
     }
   }
@@ -617,6 +640,22 @@ export async function syncPRComments(
           )
         }
       } else {
+        if (
+          sourceComment.id !== undefined &&
+          existingComments.some(comment =>
+            hasAmbiguousSyncMetaRef(
+              comment.body,
+              sourcePlatform,
+              'comment',
+              sourceComment.id!,
+            ),
+          )
+        ) {
+          core.debug(
+            `Skipping comment #${sourceComment.id} on target PR #${targetPRNumber} due to ambiguous target sync metadata`,
+          )
+          continue
+        }
         await createTargetPRComment(target, targetPRNumber, formattedComment)
         core.debug(
           `Created comment by @${sourceComment.author} on target PR #${targetPRNumber}`,

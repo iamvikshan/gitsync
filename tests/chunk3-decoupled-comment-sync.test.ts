@@ -4,8 +4,9 @@ import {
   buildSocialOperations,
   executeSocialOperations,
 } from '../src/sync/socialSync'
-import { syncIssueCommentsOnly } from '../src/sync/issueSync'
-import { syncPRCommentsOnly } from '../src/sync/prSync'
+import { compareIssues, syncIssueCommentsOnly } from '../src/sync/issueSync'
+import { syncPRCommentsOnly, syncPullRequests } from '../src/sync/prSync'
+import { migrateLegacyComments } from '../src/migrate/v1ToV2'
 import { validateConfig } from '../src/handlers/validator/configValidator'
 import { TokenManager } from '../src/handlers/validator/tokenManager'
 import { PermissionValidator } from '../src/handlers/validator/permValidator'
@@ -1487,5 +1488,374 @@ ${formatSyncMeta({ platform: 'gitlab', type: 'issue', id: 70 })}`,
 
     await syncPRCommentsOnly(glClient, ghClient)
     expect(prTargets).toEqual([40])
+  })
+
+  test('neutralizeGitLabQuickActions handles CommonMark paragraph-interrupting headings, setext underlines, and HTML-comment fences', () => {
+    const config = buildConfig()
+    const ghClient = new GitHubClient(config, {
+      owner: 'octocat',
+      repo: 'hello-world',
+    })
+    const minimalOpts = {
+      enabled: true,
+      attribution: {
+        includeAuthor: false,
+        includeTimestamp: false,
+        includeSourceLink: false,
+        format: 'minimal' as const,
+      },
+      handleUpdates: true,
+      preserveFormatting: false,
+      syncReplies: true,
+    }
+
+    const headingBypass = CommentFormatter.formatSyncedComment(
+      {
+        id: 201,
+        author: 'alice',
+        body: '`example\n# Heading\n/close\ntail`',
+      },
+      ghClient,
+      1,
+      minimalOpts,
+    )
+    expect(headingBypass).toContain('# Heading\n\\/close\ntail`')
+
+    const setextBypass = CommentFormatter.formatSyncedComment(
+      {
+        id: 202,
+        author: 'alice',
+        body: '`example\n===\n/close\ntail`',
+      },
+      ghClient,
+      1,
+      minimalOpts,
+    )
+    expect(setextBypass).toContain('===\n\\/close\ntail`')
+
+    const htmlCommentFenceBypass = CommentFormatter.formatSyncedComment(
+      {
+        id: 203,
+        author: 'alice',
+        body: '<!--\n~~~\n-->\n/close\n~~~',
+      },
+      ghClient,
+      1,
+      minimalOpts,
+    )
+    expect(htmlCommentFenceBypass).toContain('-->\n\\/close\n~~~')
+
+    // Single-paragraph multiline inline code span remains intact without stray backslash
+    const inlineCodeSpan = CommentFormatter.formatSyncedComment(
+      {
+        id: 204,
+        author: 'alice',
+        body: '`foo\n/close\nbar`',
+      },
+      ghClient,
+      1,
+      minimalOpts,
+    )
+    expect(inlineCodeSpan).toContain('`foo\n/close\nbar`')
+  })
+
+  test('ambiguous duplicate target markers block duplicate creates on issues, PRs, comments, and comment-only pairing', async () => {
+    const config = buildConfig({
+      ghIssues: true,
+      ghIssueComments: true,
+      glIssues: false,
+      glIssueComments: true,
+      ghPRs: true,
+      ghPRComments: true,
+      glPRs: false,
+      glPRComments: true,
+    })
+    const ghClient = new GitHubClient(config, {
+      owner: 'octocat',
+      repo: 'hello-world',
+    })
+    const glClient = new GitLabClient(config, {
+      owner: 'gl-user',
+      repo: 'hello-world',
+    })
+
+    // 1. compareIssues skips creating a duplicate when a target issue repeats the source marker
+    const dupIssueMarker = [
+      'Existing mirror',
+      formatSyncMeta({ platform: 'github', type: 'issue', id: 10 }),
+      formatSyncMeta({ platform: 'github', type: 'issue', id: 10 }),
+    ].join('\n')
+    const issueComparisons = compareIssues(
+      [
+        {
+          number: 10,
+          title: 'Source Issue 10',
+          body: 'Source body',
+          labels: [],
+          state: 'open',
+        },
+      ],
+      [
+        {
+          number: 99,
+          title: 'Source Issue 10',
+          body: dupIssueMarker,
+          labels: [],
+          state: 'open',
+        },
+      ],
+      'github',
+      'gitlab',
+    )
+    expect(issueComparisons).toHaveLength(1)
+    expect(issueComparisons[0]?.action).toBe('skip')
+
+    // 2. syncPullRequests skips creating a duplicate when a target PR repeats the source marker
+    const dupPRMarker = [
+      'Existing PR mirror',
+      formatSyncMeta({ platform: 'github', type: 'pr', id: 12 }),
+      formatSyncMeta({ platform: 'github', type: 'pr', id: 12 }),
+    ].join('\n')
+    ghClient.syncPullRequests = mock(async () => [
+      {
+        id: 12,
+        number: 12,
+        title: 'Source PR 12',
+        description: 'PR body',
+        sourceBranch: 'feat/x',
+        targetBranch: 'main',
+        labels: [],
+        state: 'open' as const,
+        comments: [],
+      },
+    ])
+    glClient.syncPullRequests = mock(async () => [
+      {
+        id: 77,
+        number: 77,
+        title: 'Source PR 12',
+        description: dupPRMarker,
+        sourceBranch: 'feat/x',
+        targetBranch: 'main',
+        labels: [],
+        state: 'open' as const,
+        comments: [],
+      },
+    ])
+    const createdPRs: string[] = []
+    glClient.createPullRequest = mock(async (pr: { title: string }) => {
+      createdPRs.push(pr.title)
+      return 78
+    })
+    await syncPullRequests(ghClient, glClient)
+    expect(createdPRs).toEqual([])
+
+    // 3. syncIssueCommentsOnly skips creating duplicate comments when a target comment has duplicate markers
+    //    AND marks all refs from an ambiguous target issue in ambiguousSourceIds regardless of iteration order
+    const dupCommentMarker = [
+      'Existing comment mirror',
+      formatSyncMeta({ platform: 'gitlab', type: 'comment', id: 500 }),
+      formatSyncMeta({ platform: 'gitlab', type: 'comment', id: 500 }),
+    ].join('\n')
+    glClient.syncIssues = mock(async () => [
+      {
+        number: 1,
+        title: 'Ambiguous Pair',
+        body: 'source 1',
+        labels: [],
+        state: 'open' as const,
+        comments: [{ id: 400, body: 'should not pair', author: 'a' }],
+      },
+      {
+        number: 2,
+        title: 'Clean Pair',
+        body: 'source 2',
+        labels: [],
+        state: 'open' as const,
+        comments: [
+          { id: 500, body: 'already mirrored with dup marker', author: 'a' },
+          { id: 501, body: 'brand new comment', author: 'a' },
+        ],
+      },
+    ])
+    ghClient.syncIssues = mock(async () => [
+      {
+        number: 100,
+        title: 'Ambiguous Pair',
+        body: formatSyncMeta({ platform: 'gitlab', type: 'issue', id: 1 }),
+        labels: [],
+        state: 'open' as const,
+        comments: [],
+      },
+      {
+        number: 101,
+        title: 'Ambiguous Pair',
+        body: [
+          formatSyncMeta({ platform: 'gitlab', type: 'issue', id: 1 }),
+          formatSyncMeta({ platform: 'gitlab', type: 'issue', id: 999 }),
+        ].join('\n'),
+        labels: [],
+        state: 'open' as const,
+        comments: [],
+      },
+      {
+        number: 200,
+        title: 'Clean Pair',
+        body: formatSyncMeta({ platform: 'gitlab', type: 'issue', id: 2 }),
+        labels: [],
+        state: 'open' as const,
+        comments: [],
+      },
+    ])
+    ghClient.issue.fetchIssueCommentsStrict = mock(async (num: number) =>
+      num === 200 ? [{ id: 900, author: 'bot', body: dupCommentMarker }] : [],
+    )
+    const createdComments: Array<{ issueNumber: number; body: string }> = []
+    ghClient.issue.createIssueComment = mock(
+      async (issueNumber: number, body: string) => {
+        createdComments.push({ issueNumber, body })
+      },
+    )
+
+    await syncIssueCommentsOnly(glClient, ghClient)
+    expect(createdComments).toHaveLength(1)
+    expect(createdComments[0]?.issueNumber).toBe(200)
+    expect(createdComments[0]?.body).toContain('brand new comment')
+
+    // 4. syncPRCommentsOnly skips creating duplicate PR comments when a target comment has duplicate markers
+    glClient.syncPullRequests = mock(async () => [
+      {
+        id: 2,
+        number: 2,
+        title: 'Clean PR Pair',
+        description: 'source pr 2',
+        sourceBranch: 'feat/y',
+        targetBranch: 'main',
+        labels: [],
+        state: 'open' as const,
+        comments: [
+          { id: 600, body: 'already mirrored pr comment', author: 'a' },
+          { id: 601, body: 'brand new pr comment', author: 'a' },
+        ],
+      },
+    ])
+    ghClient.syncPullRequests = mock(async () => [
+      {
+        id: 210,
+        number: 210,
+        title: 'Clean PR Pair',
+        description: formatSyncMeta({ platform: 'gitlab', type: 'pr', id: 2 }),
+        sourceBranch: 'feat/y',
+        targetBranch: 'main',
+        labels: [],
+        state: 'open' as const,
+        comments: [],
+      },
+    ])
+    const dupPRCommentMarker = [
+      'Existing PR comment mirror',
+      formatSyncMeta({ platform: 'gitlab', type: 'comment', id: 600 }),
+      formatSyncMeta({ platform: 'gitlab', type: 'comment', id: 600 }),
+    ].join('\n')
+    ghClient.pullRequest.fetchPullRequestCommentsStrict = mock(async () => [
+      { id: 910, author: 'bot', body: dupPRCommentMarker },
+    ])
+    const createdPRComments: Array<{ prNumber: number; body: string }> = []
+    ghClient.pullRequest.createPullRequestComment = mock(
+      async (prNumber: number, body: string) => {
+        createdPRComments.push({ prNumber, body })
+      },
+    )
+
+    await syncPRCommentsOnly(glClient, ghClient)
+    expect(createdPRComments).toHaveLength(1)
+    expect(createdPRComments[0]?.prNumber).toBe(210)
+    expect(createdPRComments[0]?.body).toContain('brand new pr comment')
+  })
+
+  test('migrateLegacyComments matches unescaped link-free v1 GitLab inline and minimal comments with leading slashes', async () => {
+    const config = buildConfig()
+    const ghClient = new GitHubClient(config, {
+      owner: 'octocat',
+      repo: 'hello-world',
+    })
+    const glClient = new GitLabClient(config, {
+      owner: 'gl-user',
+      repo: 'hello-world',
+    })
+
+    const stampedBodies: Array<{ id: number; body: string }> = []
+    glClient.issues.updateIssueComment = mock(
+      async (_issueNumber: number, commentId: number, body: string) => {
+        stampedBodies.push({ id: commentId, body })
+      },
+    )
+
+    // Inline format: line 2 starts with /example
+    const inlineMigrated = await migrateLegacyComments({
+      source: ghClient,
+      target: glClient,
+      entityType: 'issue',
+      sourceEntityNumber: 5,
+      targetEntityNumber: 15,
+      sourceComments: [
+        { id: 301, author: 'alice', body: 'Details\n/example value' },
+      ],
+      targetComments: [
+        {
+          id: 801,
+          author: 'bot',
+          body: '**@alice** (GitHub): Details\n/example value',
+        },
+      ],
+      sourcePlatform: 'github',
+      targetPlatform: 'gitlab',
+      commentSyncOptions: {
+        enabled: true,
+        attribution: {
+          includeAuthor: true,
+          includeTimestamp: false,
+          includeSourceLink: false,
+          format: 'inline',
+        },
+        handleUpdates: true,
+        preserveFormatting: false,
+        syncReplies: true,
+      },
+    })
+    expect(inlineMigrated).toBe(1)
+    expect(stampedBodies[0]?.id).toBe(801)
+    expect(stampedBodies[0]?.body).toContain(
+      formatSyncMeta({ platform: 'github', type: 'comment', id: 301 }),
+    )
+
+    // Minimal format: neutralizeQuickActions=false preserves legacy unescaped line 1 while default true escapes it
+    const minimalOpts = {
+      enabled: true,
+      attribution: {
+        includeAuthor: true,
+        includeTimestamp: false,
+        includeSourceLink: false,
+        format: 'minimal' as const,
+      },
+      handleUpdates: true,
+      preserveFormatting: false,
+      syncReplies: true,
+    }
+    const legacyMinimal = CommentFormatter.formatSyncedComment(
+      { author: 'alice', body: '/example value' },
+      ghClient,
+      5,
+      minimalOpts,
+      false,
+    )
+    expect(legacyMinimal).toBe('/example value\n\n— @alice')
+    const safeMinimal = CommentFormatter.formatSyncedComment(
+      { author: 'alice', body: '/example value' },
+      ghClient,
+      5,
+      minimalOpts,
+    )
+    expect(safeMinimal).toBe('\\/example value\n\n— @alice')
   })
 })

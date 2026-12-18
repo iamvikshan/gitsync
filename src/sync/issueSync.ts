@@ -6,7 +6,9 @@ import { CommentFormatter, getCommentSyncOptions } from '../utils/commentUtils'
 import { LabelHelper } from '../utils/labelsUtils'
 import {
   closeUnclosedCodeFence,
+  extractAllSyncMeta,
   formatSyncMeta,
+  hasAmbiguousSyncMetaRef,
   hasAnySyncMeta,
   normalizeSyncedBody,
   parseSyncMeta,
@@ -96,7 +98,18 @@ export function compareIssues(
 
     if (!targetIssue) {
       const sourceMeta = parseSyncMeta(sourceIssue.body)
+      const hasAmbiguousTarget =
+        sourceIssue.number !== undefined &&
+        targetIssues.some(target =>
+          hasAmbiguousSyncMetaRef(
+            target.body,
+            sourcePlatform,
+            'issue',
+            sourceIssue.number!,
+          ),
+        )
       if (
+        hasAmbiguousTarget ||
         (sourceMeta?.type === 'issue' &&
           targetPlatform &&
           sourceMeta.platform === targetPlatform) ||
@@ -377,16 +390,26 @@ export async function syncIssueCommentsOnly(
     if (targetIssue.number !== undefined) {
       targetByNumber.set(targetIssue.number, targetIssue)
     }
-    const meta = parseSyncMeta(targetIssue.body)
-    if (meta?.type === 'issue' && meta.platform === sourcePlatform) {
-      if (ambiguousSourceIds.has(meta.id)) {
-        continue
+    const metas = extractAllSyncMeta(targetIssue.body)
+    if (metas.length > 1) {
+      for (const meta of metas) {
+        if (meta.type === 'issue' && meta.platform === sourcePlatform) {
+          targetBySourceId.delete(meta.id)
+          ambiguousSourceIds.add(meta.id)
+        }
       }
-      if (targetBySourceId.has(meta.id)) {
-        targetBySourceId.delete(meta.id)
-        ambiguousSourceIds.add(meta.id)
-      } else {
-        targetBySourceId.set(meta.id, targetIssue)
+    } else if (metas.length === 1) {
+      const meta = metas[0]!
+      if (meta.type === 'issue' && meta.platform === sourcePlatform) {
+        if (ambiguousSourceIds.has(meta.id)) {
+          continue
+        }
+        if (targetBySourceId.has(meta.id)) {
+          targetBySourceId.delete(meta.id)
+          ambiguousSourceIds.add(meta.id)
+        } else {
+          targetBySourceId.set(meta.id, targetIssue)
+        }
       }
     }
   }
@@ -605,6 +628,22 @@ export async function syncIssueComments(
           )
         }
       } else {
+        if (
+          sourceComment.id !== undefined &&
+          existingComments.some(comment =>
+            hasAmbiguousSyncMetaRef(
+              comment.body,
+              sourcePlatform,
+              'comment',
+              sourceComment.id!,
+            ),
+          )
+        ) {
+          core.debug(
+            `Skipping comment #${sourceComment.id} on target issue #${targetIssueNumber} due to ambiguous target sync metadata`,
+          )
+          continue
+        }
         await createTargetComment(target, targetIssueNumber, formattedComment)
         core.debug(
           `Created comment by @${sourceComment.author} on target issue #${targetIssueNumber}`,
