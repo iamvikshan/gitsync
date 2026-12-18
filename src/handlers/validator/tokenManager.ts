@@ -1,4 +1,5 @@
 import * as core from '@actions/core'
+import { createLogger } from '../../utils/logger'
 import { getActionInput } from '../inputs'
 import * as fs from 'fs'
 import * as path from 'path'
@@ -11,6 +12,8 @@ interface TokenResult {
 /**
  * Manages token retrieval and basic validation
  */
+const log = createLogger('auth')
+
 export class TokenManager {
   private static envLoaded = false
 
@@ -36,10 +39,10 @@ export class TokenManager {
             }
           }
         }
-        core.debug('✓ Loaded .env file for local development')
+        log.debug('loaded .env file for local development')
       }
     } catch (error) {
-      core.debug(
+      log.debug(
         `Could not load .env file: ${error instanceof Error ? error.message : String(error)}`,
       )
     }

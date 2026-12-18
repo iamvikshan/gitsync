@@ -1,7 +1,10 @@
-import * as core from '@actions/core'
+import { createLogger } from '../utils/logger'
+
 import { Repository, Config, Release, ReleaseAsset } from '../../types'
 import { GitHub } from '@actions/github/lib/utils'
 import { Gitlab } from '@gitbeaker/core'
+
+const log = createLogger('releases')
 
 type PlatformClient = InstanceType<typeof GitHub> | Gitlab
 type PlatformType = 'github' | 'gitlab'
@@ -30,7 +33,7 @@ export class ReleaseHelper {
 
     try {
       const octokit = this.client as InstanceType<typeof GitHub>
-      core.info('\x1b[36m🏷️ Fetching GitHub Releases...\x1b[0m')
+      log.debug('fetching GitHub releases')
 
       const { data: releases } = await octokit.rest.repos.listReleases({
         ...this.repo,
@@ -61,24 +64,20 @@ export class ReleaseHelper {
           prerelease: release.prerelease,
           createdAt: release.created_at,
           publishedAt: release.published_at || release.created_at,
-          assets: release.assets.map(
-            (asset): ReleaseAsset => ({
-              name: asset.name,
-              url: asset.browser_download_url,
-              size: asset.size,
-              contentType: asset.content_type,
-            }),
-          ),
+          assets: release.assets.map((asset): ReleaseAsset => ({
+            name: asset.name,
+            url: asset.browser_download_url,
+            size: asset.size,
+            contentType: asset.content_type,
+          })),
         }),
       )
 
-      core.info(
-        `\x1b[32m✓ Releases Fetched: ${processedReleases.length} releases\x1b[0m`,
-      )
+      log.debug(`fetched ${processedReleases.length} GitHub releases`)
       return processedReleases
     } catch (error) {
-      core.warning(
-        `\x1b[31m❌ Failed to Fetch GitHub Releases: ${error instanceof Error ? error.message : String(error)}\x1b[0m`,
+      log.warning(
+        `failed to fetch GitHub releases: ${error instanceof Error ? error.message : String(error)}`,
       )
       return []
     }
@@ -91,39 +90,35 @@ export class ReleaseHelper {
 
     try {
       const gitlab = this.client as Gitlab
-      core.info('\x1b[36m🏷️ Fetching GitLab ProjectReleases...\x1b[0m')
+      log.debug('fetching GitLab releases')
 
       const projectId = await this.getProjectId!()
       const releases = await gitlab.ProjectReleases.all(projectId)
 
-      const processedReleases = releases.map(
-        (release: unknown): Release => ({
-          id: release.tag_name,
-          tag: release.tag_name,
-          name: release.name || release.tag_name,
-          body: release.description || '',
-          draft: false,
-          prerelease: false,
-          createdAt: release.created_at,
-          publishedAt: release.released_at,
-          assets: (release.assets.links ?? []).map(
-            (asset: { name: string; url: string; link_type?: string }) => ({
-              name: asset.name,
-              url: asset.url,
-              size: 0,
-              contentType: asset.link_type || 'application/octet-stream',
-            }),
-          ),
-        }),
-      )
+      const processedReleases = releases.map((release: unknown): Release => ({
+        id: release.tag_name,
+        tag: release.tag_name,
+        name: release.name || release.tag_name,
+        body: release.description || '',
+        draft: false,
+        prerelease: false,
+        createdAt: release.created_at,
+        publishedAt: release.released_at,
+        assets: (release.assets.links ?? []).map(
+          (asset: { name: string; url: string; link_type?: string }) => ({
+            name: asset.name,
+            url: asset.url,
+            size: 0,
+            contentType: asset.link_type || 'application/octet-stream',
+          }),
+        ),
+      }))
 
-      core.info(
-        `\x1b[32m✓ ProjectReleases Fetched: ${processedReleases.length} releases\x1b[0m`,
-      )
+      log.debug(`fetched ${processedReleases.length} GitLab releases`)
       return processedReleases
     } catch (error) {
-      core.warning(
-        `\x1b[31m❌ Failed to Fetch GitLab ProjectReleases: ${error instanceof Error ? error.message : String(error)}\x1b[0m`,
+      log.warning(
+        `failed to fetch GitLab releases: ${error instanceof Error ? error.message : String(error)}`,
       )
       return []
     }
@@ -170,7 +165,7 @@ export class ReleaseHelper {
         await gitlab.Tags.show(projectId, release.tag)
         tagExists = true
       } catch (error) {
-        core.debug(`Tag ${release.tag} does not exist in GitLab repository`)
+        log.debug(`Tag ${release.tag} does not exist in GitLab repository`)
       }
 
       const releaseParams: unknown = {

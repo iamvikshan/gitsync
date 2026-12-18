@@ -2,8 +2,10 @@
 import { Config } from '../../types'
 import { GitHubClient } from './GitHub'
 import { GitLabClient } from './GitLab'
-import * as core from '@actions/core'
+import { createLogger } from '../utils/logger'
 import { getGitHubRepo, getGitLabRepo } from '../utils/repoUtils'
+
+const log = createLogger('client')
 
 export class ClientManager {
   private static githubClient: GitHubClient
@@ -11,7 +13,6 @@ export class ClientManager {
 
   static getGitHubClient(config: Config): GitHubClient {
     if (!this.githubClient) {
-      core.startGroup('🐱 GitHub Client Initialization')
       this.githubClient = new GitHubClient(config, getGitHubRepo(config))
     }
     return this.githubClient
@@ -19,22 +20,16 @@ export class ClientManager {
 
   static getGitLabClient(config: Config): GitLabClient {
     if (!this.gitlabClient) {
-      core.startGroup('🦊 GitLab Client Initialization')
-
-      // Log initialization mode
       if (config.gitlab?.projectId) {
-        core.info(
-          `Initializing GitLab client with project ID: ${config.gitlab.projectId}`,
+        log.debug(
+          `initializing GitLab client for project id ${config.gitlab.projectId}`,
         )
       } else {
-        core.info(
-          `Initializing GitLab client with repository: ${config.gitlab?.owner || ''}/${config.gitlab?.repo || ''}`,
+        log.debug(
+          `initializing GitLab client for ${config.gitlab?.owner || ''}/${config.gitlab?.repo || ''}`,
         )
       }
-
       this.gitlabClient = new GitLabClient(config, getGitLabRepo(config))
-
-      core.endGroup()
     }
     return this.gitlabClient
   }

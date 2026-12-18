@@ -28,6 +28,6 @@
       "@types/*": ["./types/*"]
     }
   },
-  "include": ["src/**/*", "tests/**/*", "types/**/*"],
+  "include": ["src/**/*", "types/**/*"],
   "exclude": ["node_modules", "coverage"]
 }

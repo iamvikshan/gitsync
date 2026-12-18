@@ -1,6 +1,6 @@
 // src/structures/github/GitHub.ts
 import * as github from '@actions/github'
-import * as core from '@actions/core'
+import { createLogger } from '../utils/logger'
 import {
   Repository,
   Config,
@@ -20,6 +20,8 @@ import {
   TagHelper,
   PermsHelper,
 } from '@/src/helpers'
+
+const log = createLogger('github')
 
 export class GitHubClient implements IClient {
   public config: Config
@@ -57,9 +59,7 @@ export class GitHubClient implements IClient {
     )
     this.tags = new TagHelper(this.octokit, 'github', this.repo, this.config)
     this.perms = new PermsHelper(this.octokit, 'github', this.repo, this.config)
-    core.info(
-      `\x1b[32m✓ GitHub Client Initialized: ${repo.owner}/${repo.repo}\x1b[0m`,
-    )
+    log.debug(`initialized client for ${repo.owner}/${repo.repo}`)
   }
 
   async getRepoInfo() {
@@ -155,7 +155,7 @@ export class GitHubClient implements IClient {
         date: commit.author.date,
       }
     } catch (error) {
-      core.debug(`Failed to get commit details for ${commitSha}: ${error}`)
+      log.debug(`Failed to get commit details for ${commitSha}: ${error}`)
       return null
     }
   }

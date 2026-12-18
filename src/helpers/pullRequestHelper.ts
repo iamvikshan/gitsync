@@ -1,5 +1,6 @@
-import * as core from '@actions/core'
+import { createLogger } from '../utils/logger'
 import { Repository, Config, PullRequest, Comment } from '../../types'
+
 import { LabelHelper } from '@/src/utils/labelsUtils'
 import { GitHub } from '@actions/github/lib/utils'
 import { Gitlab } from '@gitbeaker/core'
@@ -11,6 +12,8 @@ import {
   GITHUB_FETCH_CONCURRENCY,
   mapWithConcurrency,
 } from '../utils/concurrency'
+
+const log = createLogger('prs')
 
 export class PullRequestHelper {
   constructor(
@@ -61,7 +64,7 @@ export class PullRequestHelper {
 
     try {
       const octokit = this.client as InstanceType<typeof GitHub>
-      core.info('\x1b[36m🔀 Fetching GitHub Pull Requests...\x1b[0m')
+      log.debug('fetching GitHub pull requests')
 
       const prs = await octokit.paginate(octokit.rest.pulls.list, {
         ...this.repo,
@@ -96,7 +99,7 @@ export class PullRequestHelper {
               )
             } catch (commentError) {
               failedCommentFetches++
-              core.warning(
+              log.warning(
                 `Failed to fetch comments for GitHub PR #${pr.number}: ${
                   commentError instanceof Error
                     ? commentError.message
@@ -136,18 +139,16 @@ export class PullRequestHelper {
       )
 
       if (failedCommentFetches > 0) {
-        core.warning(
+        log.warning(
           `${failedCommentFetches} PR(s) had comment fetch failures and will be retried next run`,
         )
       }
 
-      core.info(
-        `\x1b[32m✓ Pull Requests Fetched: ${processedPRs.length} PRs\x1b[0m`,
-      )
+      log.debug(`fetched ${processedPRs.length} GitHub pull requests`)
       return processedPRs
     } catch (error) {
-      core.warning(
-        `\x1b[31m❌ Failed to Fetch GitHub Pull Requests: ${error instanceof Error ? error.message : String(error)}\x1b[0m`,
+      log.warning(
+        `failed to fetch GitHub pull requests: ${error instanceof Error ? error.message : String(error)}`,
       )
       if (options?.strict) {
         throw error
@@ -166,7 +167,7 @@ export class PullRequestHelper {
 
     try {
       const gitlab = this.client as Gitlab
-      core.info('\x1b[36m🔀 Fetching GitLab Merge Requests...\x1b[0m')
+      log.debug('fetching GitLab merge requests')
 
       const projectId = await this.getProjectId!()
       const mrs = await gitlab.MergeRequests.all({
@@ -221,13 +222,11 @@ export class PullRequestHelper {
         ),
       )
 
-      core.info(
-        `\x1b[32m✓ Merge Requests Fetched: ${processedPRs.length} MRs\x1b[0m`,
-      )
+      log.debug(`fetched ${processedPRs.length} GitLab merge requests`)
       return processedPRs
     } catch (error) {
-      core.warning(
-        `\x1b[31m❌ Failed to Fetch GitLab Merge Requests: ${error instanceof Error ? error.message : String(error)}\x1b[0m`,
+      log.warning(
+        `failed to fetch GitLab merge requests: ${error instanceof Error ? error.message : String(error)}`,
       )
       if (options?.strict) {
         throw error
@@ -413,7 +412,7 @@ export class PullRequestHelper {
             })
             return
           } catch (mergeError: unknown) {
-            core.warning(
+            log.warning(
               `Failed to merge MR #${number}: ${mergeError instanceof Error ? mergeError.message : String(mergeError)}`,
             )
             await gitlab.MergeRequests.edit(projectId, number, {
@@ -421,7 +420,7 @@ export class PullRequestHelper {
             })
           }
         } else {
-          core.info(
+          log.debug(
             `MR #${number} is already ${currentMR.state}, closing instead of merging`,
           )
           if (currentMR.state === 'opened') {
@@ -539,7 +538,7 @@ export class PullRequestHelper {
     try {
       return await this.fetchGitHubPullRequestCommentsStrict(prNumber)
     } catch (error) {
-      core.warning(
+      log.warning(
         `Failed to fetch comments for PR #${prNumber}: ${error instanceof Error ? error.message : String(error)}`,
       )
       return []
@@ -551,7 +550,7 @@ export class PullRequestHelper {
       try {
         return await this.getRepoUrl()
       } catch (urlError) {
-        core.warning(
+        log.warning(
           `Failed to resolve GitLab repository URL for MR comments: ${
             urlError instanceof Error ? urlError.message : String(urlError)
           }`,
@@ -613,7 +612,7 @@ export class PullRequestHelper {
         preResolvedRepoUrl,
       )
     } catch (error) {
-      core.warning(
+      log.warning(
         `Failed to fetch comments for MR #${mrIid}: ${error instanceof Error ? error.message : String(error)}`,
       )
       return []

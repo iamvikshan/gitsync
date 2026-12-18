@@ -1,4 +1,4 @@
-import * as core from '@actions/core'
+import { createLogger } from '../utils/logger'
 import { Gitlab } from '@gitbeaker/rest'
 import {
   Repository,
@@ -21,6 +21,8 @@ import {
   RepoHelper,
 } from '@/src/helpers'
 import { ErrorCodes } from '@/src/utils/errorCodes'
+
+const log = createLogger('gitlab')
 
 export class GitLabClient implements IClient {
   public config: Config
@@ -56,7 +58,7 @@ export class GitLabClient implements IClient {
     }
 
     const host = this.formatHostUrl(config.gitlab.host || 'gitlab.com')
-    core.info(`Initializing GitLab client for host: ${host}`)
+    log.debug(`initializing client for host ${host}`)
 
     this.gitlab = new Gitlab({
       token: config.gitlab.token,
@@ -112,7 +114,7 @@ export class GitLabClient implements IClient {
     this.projectCreator = new RepoHelper(this.gitlab, 'gitlab', this.repo)
     this.projectId = config.gitlab.projectId || null
 
-    core.info(`\x1b[32m✓ GitLab client initialized successfully\x1b[0m`)
+    log.debug('client initialized')
   }
 
   private formatHostUrl(host: string): string {
@@ -145,7 +147,7 @@ export class GitLabClient implements IClient {
         if (!this.projectId) {
           throw new Error('Failed to get project ID')
         }
-        core.info(`Project ID retrieved: ${this.projectId}`)
+        log.debug(`project ID retrieved: ${this.projectId}`)
         return this.projectId
       } catch (error) {
         throw new Error(
@@ -213,8 +215,8 @@ export class GitLabClient implements IClient {
             { cause: error },
           )
         }
-        core.warning(
-          `Failed to fetch GitLab project metadata for ${fallbackPath} (ID: ${projectId}): ${errMsg}. Using configured path fallback.`,
+        log.warning(
+          `failed to fetch GitLab project metadata for ${fallbackPath} (ID: ${projectId}): ${errMsg}. Using configured path fallback.`,
         )
         this.projectInfo = {
           id: projectId,
@@ -333,7 +335,7 @@ export class GitLabClient implements IClient {
         date: commit.created_at,
       }
     } catch (error) {
-      core.debug(`Failed to get commit details for ${commitSha}: ${error}`)
+      log.debug(`Failed to get commit details for ${commitSha}: ${error}`)
       return null
     }
   }

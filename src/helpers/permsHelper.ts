@@ -1,10 +1,13 @@
 import { PermissionValidator } from '@/src/handlers/validator'
 import { Config, PermissionCheck, Repository } from '../../types'
 import { ErrorCodes } from '@/src/utils/errorCodes'
-import * as core from '@actions/core'
+import { createLogger } from '../utils/logger'
+
 import { RepoHelper } from './repoHelper'
 import { GitHub } from '@actions/github/lib/utils'
 import { Gitlab } from '@gitbeaker/core'
+
+const log = createLogger('auth')
 
 type PlatformClient = InstanceType<typeof GitHub> | Gitlab
 type PlatformType = 'github' | 'gitlab'
@@ -63,7 +66,7 @@ export class PermsHelper {
         this.config.gitlab.enabled,
       )
 
-      core.info('\x1b[32m✓ Repository Access Verified\x1b[0m')
+      log.debug('GitHub repository access verified')
     } catch (error) {
       throw new Error(
         `${ErrorCodes.EGHUB}: ${error instanceof Error ? error.message : String(error)}`,
@@ -75,12 +78,10 @@ export class PermsHelper {
   private async validateGitLabAccess(): Promise<void> {
     try {
       const gitlab = this.client as Gitlab
-      core.info('GitLab Access Validation')
+      log.debug('validating GitLab access')
 
       const projectId = await this.getProjectId!()
-      core.info(
-        `\x1b[32m✓ Validating access using Project ID: ${projectId}\x1b[0m`,
-      )
+      log.debug(`validating GitLab access for project id ${projectId}`)
 
       const permissionChecks: PermissionCheck[] = [
         {
@@ -118,11 +119,11 @@ export class PermsHelper {
         this.config.github.enabled,
       )
 
-      core.info(
-        `\x1b[32m✓ GitLab Project Access Verified: ${this.repo.owner}/${this.repo.repo}; Project ID: ${projectId}\x1b[0m`,
+      log.debug(
+        `GitLab project access verified (${this.repo.owner}/${this.repo.repo}, id ${projectId})`,
       )
     } catch (error) {
-      core.error('GitLab access validation failed')
+      log.error('GitLab access validation failed')
       throw new Error(
         `${ErrorCodes.EGLAB}: ${error instanceof Error ? error.message : String(error)}`,
         { cause: error },

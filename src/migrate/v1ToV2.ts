@@ -1,4 +1,4 @@
-import * as core from '@actions/core'
+import { createLogger } from '../utils/logger'
 import { Comment, Issue, PullRequest } from '../../types'
 import { GitHubClient } from '../structures/GitHub'
 import { GitLabClient } from '../structures/GitLab'
@@ -25,6 +25,8 @@ import {
  * Once an item carries `gitsync:meta`, it is skipped in O(1) with zero API calls.
  * When v1 migration is no longer needed, delete this file and its call sites.
  */
+
+const log = createLogger('migrate')
 
 const LEGACY_ISSUE_FOOTER_REGEX =
   /^[ \t]*---[ \t]*(?:\r\n|[\r\n\u2028\u2029])+\*\*(?:[^\r\n\u2028\u2029]*[ \t])?Synced from (GitHub|GitLab)\*\*(?=(?:\r\n|[\r\n\u2028\u2029])+(?:-[ \t]+\*\*(?:Original Issue|Repository|Platform)\*\*:|>[ \t]*(?:\u{1F4AC}[ \t]*)?\*\*Note\*\*:))(?:(?:\r\n|[\r\n\u2028\u2029])+-[ \t]+\*\*(?:Original Issue|Repository|Platform)\*\*:[^\r\n\u2028\u2029]*){0,3}(?:(?:\r\n|[\r\n\u2028\u2029])+>[ \t]*(?:\u{1F4AC}[ \t]*)?\*\*Note\*\*:[^\r\n\u2028\u2029]*)?/gimu
@@ -269,7 +271,7 @@ async function migrateIssueSide(
       // Stamp in memory even on transient failure so this run pairs instead of
       // creating a duplicate; the next run fetches the unmarked issue and retries.
       issue.body = migratedBody
-      core.warning(
+      log.warning(
         `Failed to migrate legacy issue #${issue.number}: ${
           error instanceof Error ? error.message : String(error)
         }`,
@@ -330,7 +332,7 @@ export async function migrateLegacyIssues(params: {
   }
 
   if (migrated > 0) {
-    core.info(`Migrated ${migrated} legacy v1 issue(s) to v2 metadata format`)
+    log.info(`Migrated ${migrated} legacy v1 issue(s) to v2 metadata format`)
   }
   return migrated
 }
@@ -426,7 +428,7 @@ export async function migrateLegacyPullRequests(
       // Stamp in memory so this run pairs without creating a duplicate;
       // next run fetches the unmarked PR and retries persistence.
       targetPR.description = migratedDescription
-      core.warning(
+      log.warning(
         `Failed to migrate legacy target PR #${targetPR.number}: ${
           error instanceof Error ? error.message : String(error)
         }`,
@@ -435,7 +437,7 @@ export async function migrateLegacyPullRequests(
   }
 
   if (migrated > 0) {
-    core.info(`Migrated ${migrated} legacy v1 PR(s) to v2 metadata format`)
+    log.info(`Migrated ${migrated} legacy v1 PR(s) to v2 metadata format`)
   }
   return migrated
 }
@@ -494,7 +496,7 @@ async function stampCommentMeta(
     comment.body = migratedBody
     return true
   } catch (error) {
-    core.warning(
+    log.warning(
       `Failed to migrate legacy comment #${comment.id} on ${entityType} #${entityNumber}: ${
         error instanceof Error ? error.message : String(error)
       }`,
@@ -874,7 +876,7 @@ export async function migrateLegacyComments(params: {
     quarantinedTargetIds.size > 0 ||
     skipSync
   ) {
-    core.warning(
+    log.warning(
       `Quarantined ambiguous legacy comment migration on ${entityType} #${targetEntityNumber} (sourceIds=[${Array.from(quarantinedSourceIds).join(',')}], targetIds=[${Array.from(quarantinedTargetIds).join(',')}], skipSync=${skipSync})`,
     )
   }

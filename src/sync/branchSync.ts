@@ -1,9 +1,12 @@
 // src/sync/branches.ts
-import * as core from '@actions/core'
+import { createLogger } from '../utils/logger'
+
 import { Branch, BranchComparison, Config } from '../../types'
 import { GitHubClient } from '../structures/GitHub'
 import { GitLabClient } from '../structures/GitLab'
 import { botDefaults, protectedBranches } from '../utils/defaults'
+
+const log = createLogger('branches')
 
 /**
  * Converts glob patterns to regex patterns
@@ -131,7 +134,7 @@ export function compareBranches(
           protected: sourceBranch.protected,
           reason: 'Branch appears to be a deleted PR/MR branch',
         })
-        core.debug(
+        log.debug(
           `Branch ${sourceBranch.name} skipped - appears to be deleted PR/MR branch`,
         )
         continue
@@ -145,7 +148,7 @@ export function compareBranches(
         protected: sourceBranch.protected,
         reason: 'Branch does not exist in target',
       })
-      core.debug(`Branch ${sourceBranch.name} will be created in target`)
+      log.debug(`Branch ${sourceBranch.name} will be created in target`)
       continue
     }
 
@@ -164,7 +167,7 @@ export function compareBranches(
           protected: sourceBranch.protected,
           reason: shouldUpdate.reason,
         })
-        core.debug(
+        log.debug(
           `Branch ${sourceBranch.name} will be updated in target: ${shouldUpdate.reason}`,
         )
       } else {
@@ -178,9 +181,7 @@ export function compareBranches(
           protected: sourceBranch.protected,
           reason: shouldUpdate.reason,
         })
-        core.debug(
-          `Branch ${sourceBranch.name} skipped: ${shouldUpdate.reason}`,
-        )
+        log.debug(`Branch ${sourceBranch.name} skipped: ${shouldUpdate.reason}`)
       }
     } else {
       comparisons.push({
@@ -193,7 +194,7 @@ export function compareBranches(
         protected: sourceBranch.protected,
         reason: 'Commits are identical',
       })
-      core.debug(`Branch ${sourceBranch.name} is up to date`)
+      log.debug(`Branch ${sourceBranch.name} is up to date`)
     }
   }
 
@@ -395,34 +396,36 @@ function logBidirectionalSyncPlan(
   ).length
   const skipped = syncActions.filter(a => a.action === 'skip').length
 
-  core.info(`📊 Bidirectional Sync Plan:`)
-  if (toGithub > 0) core.info(`  → GitHub: ${toGithub} branches`)
-  if (toGitlab > 0) core.info(`  → GitLab: ${toGitlab} branches`)
+  log.info(
+    `bidirectional plan: to_github=${toGithub}, to_gitlab=${toGitlab}, delete_gitlab=${deleteFromGitlab}, skip=${skipped}`,
+  )
+  if (toGithub > 0) log.debug(`to GitHub: ${toGithub} branches`)
+  if (toGitlab > 0) log.debug(`to GitLab: ${toGitlab} branches`)
   if (deleteFromGitlab > 0)
-    core.info(`  🗑️ Delete from GitLab: ${deleteFromGitlab} branches`)
-  if (skipped > 0) core.info(`  ⏭️ Skipped: ${skipped} branches`)
+    log.debug(`delete from GitLab: ${deleteFromGitlab} branches`)
+  if (skipped > 0) log.debug(`skipped: ${skipped} branches`)
 
   // Log detailed actions
-  core.startGroup('🔍 Detailed Sync Actions')
-  for (const action of syncActions) {
-    if (action.action !== 'skip') {
-      let direction: string
-      if (action.action === 'sync-to-github') {
-        direction = 'GitLab → GitHub'
-      } else if (action.action === 'sync-to-gitlab') {
-        direction = 'GitHub → GitLab'
-      } else if (action.action === 'delete-from-gitlab') {
-        direction = '🗑️ Delete from GitLab'
-      } else {
-        direction = 'Unknown'
-      }
+  log.debugGroup('detailed sync actions', () => {
+    for (const action of syncActions) {
+      if (action.action !== 'skip') {
+        let direction: string
+        if (action.action === 'sync-to-github') {
+          direction = 'GitLab → GitHub'
+        } else if (action.action === 'sync-to-gitlab') {
+          direction = 'GitHub → GitLab'
+        } else if (action.action === 'delete-from-gitlab') {
+          direction = 'Delete from GitLab'
+        } else {
+          direction = 'Unknown'
+        }
 
-      core.info(`${action.branch}: ${direction}`)
-      core.info(`  Commit: ${action.sourceCommit.substring(0, 8)}`)
-      core.info(`  Reason: ${action.reason}`)
+        log.debug(`${action.branch}: ${direction}`)
+        log.debug(`  commit: ${action.sourceCommit.substring(0, 8)}`)
+        log.debug(`  reason: ${action.reason}`)
+      }
     }
-  }
-  core.endGroup()
+  })
 }
 
 /**
@@ -442,71 +445,75 @@ async function executeBidirectionalSync(
   const actionsToProcess = syncActions.filter(a => a.action !== 'skip')
 
   if (actionsToProcess.length === 0) {
-    core.info('✅ All branches are already in sync')
+    log.info('already in sync')
     return
   }
 
-  core.startGroup('🔄 Executing Sync Actions')
+  await log.group('executing sync actions', async () => {
+    // Process actions in parallel with controlled concurrency
+    const BATCH_SIZE = 3 // Process 3 branches at a time for bidirectional sync
+    const batches = []
+    for (let i = 0; i < actionsToProcess.length; i += BATCH_SIZE) {
+      batches.push(actionsToProcess.slice(i, i + BATCH_SIZE))
+    }
 
-  // Process actions in parallel with controlled concurrency
-  const BATCH_SIZE = 3 // Process 3 branches at a time for bidirectional sync
-  const batches = []
-  for (let i = 0; i < actionsToProcess.length; i += BATCH_SIZE) {
-    batches.push(actionsToProcess.slice(i, i + BATCH_SIZE))
-  }
-
-  for (const batch of batches) {
-    const batchResults = await Promise.allSettled(
-      batch.map(async action => {
-        try {
-          if (action.action === 'sync-to-github') {
-            core.info(`🔄 Syncing ${action.branch} to GitHub`)
-            await githubClient.updateBranch(action.branch, action.sourceCommit)
-            core.info(`✅ Synced ${action.branch} to GitHub`)
-          } else if (action.action === 'sync-to-gitlab') {
-            core.info(`🔄 Syncing ${action.branch} to GitLab`)
-            await gitlabClient.updateBranch(action.branch, action.sourceCommit)
-            core.info(`✅ Synced ${action.branch} to GitLab`)
-          } else if (action.action === 'delete-from-gitlab') {
-            core.info(`🗑️ Deleting ${action.branch} from GitLab`)
-            await gitlabClient.deleteBranch(action.branch)
-            core.info(`✅ Deleted ${action.branch} from GitLab`)
+    for (const batch of batches) {
+      const batchResults = await Promise.allSettled(
+        batch.map(async action => {
+          try {
+            if (action.action === 'sync-to-github') {
+              log.debug(`syncing ${action.branch} -> GitHub`)
+              await githubClient.updateBranch(
+                action.branch,
+                action.sourceCommit,
+              )
+              log.info(`synced ${action.branch} -> GitHub`)
+            } else if (action.action === 'sync-to-gitlab') {
+              log.debug(`syncing ${action.branch} -> GitLab`)
+              await gitlabClient.updateBranch(
+                action.branch,
+                action.sourceCommit,
+              )
+              log.info(`synced ${action.branch} -> GitLab`)
+            } else if (action.action === 'delete-from-gitlab') {
+              log.debug(`deleting ${action.branch} from GitLab`)
+              await gitlabClient.deleteBranch(action.branch)
+              log.info(`deleted ${action.branch} from GitLab`)
+            }
+            return { branch: action.branch, status: 'success' }
+          } catch (error) {
+            const errorMessage =
+              error instanceof Error ? error.message : String(error)
+            log.warning(`Failed to sync ${action.branch}: ${errorMessage}`)
+            return {
+              branch: action.branch,
+              status: 'failed',
+              error: errorMessage,
+            }
           }
-          return { branch: action.branch, status: 'success' }
-        } catch (error) {
-          const errorMessage =
-            error instanceof Error ? error.message : String(error)
-          core.warning(`Failed to sync ${action.branch}: ${errorMessage}`)
-          return {
-            branch: action.branch,
-            status: 'failed',
-            error: errorMessage,
-          }
-        }
-      }),
-    )
-
-    // Log batch results
-    const successful = batchResults.filter(
-      r => r.status === 'fulfilled' && r.value.status === 'success',
-    )
-    const failed = batchResults.filter(
-      r =>
-        r.status === 'rejected' ||
-        (r.status === 'fulfilled' && r.value.status === 'failed'),
-    )
-
-    if (successful.length > 0) {
-      core.info(
-        `✓ Batch completed: ${successful.length} branches synced successfully`,
+        }),
       )
-    }
-    if (failed.length > 0) {
-      core.warning(`⚠️ Batch issues: ${failed.length} branches failed to sync`)
-    }
-  }
 
-  core.endGroup()
+      // Log batch results
+      const successful = batchResults.filter(
+        r => r.status === 'fulfilled' && r.value.status === 'success',
+      )
+      const failed = batchResults.filter(
+        r =>
+          r.status === 'rejected' ||
+          (r.status === 'fulfilled' && r.value.status === 'failed'),
+      )
+
+      if (successful.length > 0) {
+        log.debug(
+          `Batch completed: ${successful.length} branches synced successfully`,
+        )
+      }
+      if (failed.length > 0) {
+        log.warning(`${failed.length} branches failed to sync in batch`)
+      }
+    }
+  })
 }
 
 /**
@@ -518,7 +525,7 @@ export async function syncBranchesBidirectional(
   gitlabClient: GitLabClient,
 ): Promise<void> {
   const config = githubClient.config // Use GitHub client's config
-  core.info('🔄 Starting intelligent bidirectional branch sync...')
+  log.debug('starting bidirectional branch sync')
 
   // Fetch branches from both repositories simultaneously
   const [githubBranches, gitlabBranches] = await Promise.all([
@@ -538,8 +545,8 @@ export async function syncBranchesBidirectional(
     gitlabBranches,
   )
 
-  core.info(
-    `🔍 Unified Branch Analysis: ${unifiedBranches.length} unique branches found`,
+  log.debug(
+    `Unified Branch Analysis: ${unifiedBranches.length} unique branches found`,
   )
 
   // Process each branch with intelligent sync logic
@@ -562,7 +569,7 @@ export async function syncBranchesBidirectional(
   // Execute sync actions
   await executeBidirectionalSync(syncActions, githubClient, gitlabClient)
 
-  core.info('✅ Bidirectional branch sync completed')
+  log.debug('bidirectional branch sync finished')
 }
 
 export async function syncBranches(
@@ -594,115 +601,111 @@ export async function syncBranches(
   )
 
   // Log sync plan with enhanced details
-  core.info('\n🔍 Branch Sync Analysis:')
+  log.debug('analyzing branches')
   logSyncPlan(branchComparisons)
 
   // Process branches in parallel with controlled concurrency
   const actionsToProcess = branchComparisons.filter(c => c.action !== 'skip')
 
   if (actionsToProcess.length === 0) {
-    core.info('✅ All branches are already in sync')
+    log.info('already in sync')
     return
   }
 
   // Group detailed operations under collapsible section
-  core.startGroup('🔄 Branch Operations')
-
-  // Process branch operations in parallel with controlled concurrency
-  const BRANCH_BATCH_SIZE = 5 // Process 5 branches at a time
-  const batches = []
-  for (let i = 0; i < actionsToProcess.length; i += BRANCH_BATCH_SIZE) {
-    batches.push(actionsToProcess.slice(i, i + BRANCH_BATCH_SIZE))
-  }
-
-  for (const batch of batches) {
-    const batchResults = await Promise.allSettled(
-      batch.map(async comparison => {
-        try {
-          switch (comparison.action) {
-            case 'create':
-              core.info(`🆕 Creating: ${comparison.name}`)
-              await createBranch(target, comparison)
-              return {
-                name: comparison.name,
-                action: 'create',
-                status: 'success',
-              }
-            case 'update':
-              core.info(`🔄 Updating: ${comparison.name}`)
-              await updateBranch(target, comparison)
-              return {
-                name: comparison.name,
-                action: 'update',
-                status: 'success',
-              }
-            default:
-              return {
-                name: comparison.name,
-                action: comparison.action,
-                status: 'skipped',
-              }
-          }
-        } catch (error) {
-          const errorMessage =
-            error instanceof Error ? error.message : String(error)
-          core.warning(
-            `Failed to ${comparison.action} branch ${comparison.name}: ${errorMessage}`,
-          )
-          return {
-            name: comparison.name,
-            action: comparison.action,
-            status: 'failed',
-            error: errorMessage,
-          }
-        }
-      }),
-    )
-
-    // Log batch results
-    const successful = batchResults.filter(
-      r => r.status === 'fulfilled' && r.value.status === 'success',
-    )
-    const failed = batchResults.filter(
-      r =>
-        r.status === 'rejected' ||
-        (r.status === 'fulfilled' && r.value.status === 'failed'),
-    )
-
-    if (successful.length > 0) {
-      core.info(
-        `✓ Batch completed: ${successful.length} branches processed successfully`,
-      )
+  await log.group('operations', async () => {
+    // Process branch operations in parallel with controlled concurrency
+    const BRANCH_BATCH_SIZE = 5 // Process 5 branches at a time
+    const batches = []
+    for (let i = 0; i < actionsToProcess.length; i += BRANCH_BATCH_SIZE) {
+      batches.push(actionsToProcess.slice(i, i + BRANCH_BATCH_SIZE))
     }
-    if (failed.length > 0) {
-      core.warning(
-        `⚠️ Batch issues: ${failed.length} branches failed to process`,
-      )
-    }
-  }
 
-  core.endGroup()
-  core.info('✓ Branch synchronization completed')
+    for (const batch of batches) {
+      const batchResults = await Promise.allSettled(
+        batch.map(async comparison => {
+          try {
+            switch (comparison.action) {
+              case 'create':
+                log.debug(`creating ${comparison.name}`)
+                await createBranch(target, comparison)
+                return {
+                  name: comparison.name,
+                  action: 'create',
+                  status: 'success',
+                }
+              case 'update':
+                log.debug(`updating ${comparison.name}`)
+                await updateBranch(target, comparison)
+                return {
+                  name: comparison.name,
+                  action: 'update',
+                  status: 'success',
+                }
+              default:
+                return {
+                  name: comparison.name,
+                  action: comparison.action,
+                  status: 'skipped',
+                }
+            }
+          } catch (error) {
+            const errorMessage =
+              error instanceof Error ? error.message : String(error)
+            log.warning(
+              `Failed to ${comparison.action} branch ${comparison.name}: ${errorMessage}`,
+            )
+            return {
+              name: comparison.name,
+              action: comparison.action,
+              status: 'failed',
+              error: errorMessage,
+            }
+          }
+        }),
+      )
+
+      // Log batch results
+      const successful = batchResults.filter(
+        r => r.status === 'fulfilled' && r.value.status === 'success',
+      )
+      const failed = batchResults.filter(
+        r =>
+          r.status === 'rejected' ||
+          (r.status === 'fulfilled' && r.value.status === 'failed'),
+      )
+
+      if (successful.length > 0) {
+        log.debug(
+          `Batch completed: ${successful.length} branches processed successfully`,
+        )
+      }
+      if (failed.length > 0) {
+        log.warning(`Batch issues: ${failed.length} branches failed to process`)
+      }
+    }
+  })
+  log.debug('branch sync finished')
 }
 
 async function createBranch(
   target: GitHubClient | GitLabClient,
   comparison: BranchComparison,
 ): Promise<void> {
-  core.info(`🌱 Creating branch ${comparison.name}`)
+  log.debug(`creating branch ${comparison.name}`)
   // Implementation will be handled by the specific client (GitHub/GitLab)
   await target.createBranch(comparison.name, comparison.sourceCommit)
-  core.info(`✓ Created branch ${comparison.name}`)
+  log.info(`created branch ${comparison.name}`)
 }
 
 async function updateBranch(
   target: GitHubClient | GitLabClient,
   comparison: BranchComparison,
 ): Promise<void> {
-  core.info(`📝 Updating branch ${comparison.name}`)
+  log.debug(`updating branch ${comparison.name}`)
   // Implementation will be handled by the specific client (GitHub/GitLab)
   await target.updateBranch(comparison.name, comparison.sourceCommit)
-  core.info(`✓ Updated branch ${comparison.name}`)
+  log.info(`updated branch ${comparison.name}`)
 }
 
 function logSyncPlan(comparisons: BranchComparison[]): void {
@@ -712,7 +715,7 @@ function logSyncPlan(comparisons: BranchComparison[]): void {
   const totalActions = create + update
 
   if (totalActions === 0) {
-    core.info(`✅ All branches are already in sync (${skip} branches checked)`)
+    log.info(`already in sync (${skip} checked)`)
     return
   }
 
@@ -721,29 +724,29 @@ function logSyncPlan(comparisons: BranchComparison[]): void {
   if (create > 0) actions.push(`Create ${create} branches`)
   if (update > 0) actions.push(`Update ${update} branches`)
 
-  core.info(`📊 Branch Sync Plan: ${actions.join(', ')}`)
+  log.info(`plan: ${actions.join(', ').toLowerCase()}`)
 
   // Log detailed reasons for debugging
-  core.startGroup('🔍 Detailed Branch Analysis')
-  for (const comparison of comparisons) {
-    if (comparison.action !== 'skip') {
-      const sourceDate = comparison.sourceCommitDate
-        ? new Date(comparison.sourceCommitDate).toISOString()
-        : 'unknown'
-      const targetDate = comparison.targetCommitDate
-        ? new Date(comparison.targetCommitDate).toISOString()
-        : 'N/A'
-      core.info(`${comparison.action.toUpperCase()}: ${comparison.name}`)
-      core.info(
-        `  Source: ${comparison.sourceCommit.substring(0, 8)} (${sourceDate})`,
-      )
-      if (comparison.targetCommit) {
-        core.info(
-          `  Target: ${comparison.targetCommit.substring(0, 8)} (${targetDate})`,
+  log.debugGroup('detailed analysis', () => {
+    for (const comparison of comparisons) {
+      if (comparison.action !== 'skip') {
+        const sourceDate = comparison.sourceCommitDate
+          ? new Date(comparison.sourceCommitDate).toISOString()
+          : 'unknown'
+        const targetDate = comparison.targetCommitDate
+          ? new Date(comparison.targetCommitDate).toISOString()
+          : 'N/A'
+        log.debug(`${comparison.action}: ${comparison.name}`)
+        log.debug(
+          `  Source: ${comparison.sourceCommit.substring(0, 8)} (${sourceDate})`,
         )
+        if (comparison.targetCommit) {
+          log.debug(
+            `  Target: ${comparison.targetCommit.substring(0, 8)} (${targetDate})`,
+          )
+        }
+        log.debug(`  reason: ${comparison.reason}`)
       }
-      core.info(`  Reason: ${comparison.reason}`)
     }
-  }
-  core.endGroup()
+  })
 }

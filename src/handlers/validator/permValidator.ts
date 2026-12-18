@@ -1,6 +1,8 @@
 // src/handlers/validator/permValidator.ts
 import { PermissionCheck } from '../../../types'
-import * as core from '@actions/core'
+import { createLogger } from '../../utils/logger'
+
+const log = createLogger('auth')
 
 type SyncFeatureMap = Record<
   string,
@@ -24,36 +26,31 @@ export class PermissionValidator {
     peerSync?: unknown,
     peerEnabled = true,
   ): Promise<void> {
-    core.startGroup(`🔍 ${platform.toUpperCase()} Permissions Validation`)
-    core.info(
-      `\x1b[36mValidating ${platform} permissions for: ${repoInfo}\x1b[0m`,
-    )
+    await log.group(`${platform} permissions (${repoInfo})`, async () => {
+      const syncRecord = sync as SyncFeatureMap | undefined
+      const peerSyncRecord = peerEnabled
+        ? (peerSync as SyncFeatureMap | undefined)
+        : undefined
 
-    const syncRecord = sync as SyncFeatureMap | undefined
-    const peerSyncRecord = peerEnabled
-      ? (peerSync as SyncFeatureMap | undefined)
-      : undefined
-
-    for (const check of checks) {
-      const ownFeature = getFeatureConfig(syncRecord, check.feature)
-      const peerFeature = getFeatureConfig(peerSyncRecord, check.feature)
-      if (
-        ownFeature?.enabled ||
-        ownFeature?.comments?.enabled ||
-        peerFeature?.enabled ||
-        peerFeature?.comments?.enabled
-      ) {
-        try {
-          await check.check()
-          core.info(`\x1b[32m✓ ${check.feature} permissions verified\x1b[0m`)
-        } catch {
-          const errorMessage = `${platform}: ${check.warningMessage}`
-          core.setFailed(`\x1b[31m✖ ${errorMessage}\x1b[0m`)
-          throw new Error(errorMessage)
+      for (const check of checks) {
+        const ownFeature = getFeatureConfig(syncRecord, check.feature)
+        const peerFeature = getFeatureConfig(peerSyncRecord, check.feature)
+        if (
+          ownFeature?.enabled ||
+          ownFeature?.comments?.enabled ||
+          peerFeature?.enabled ||
+          peerFeature?.comments?.enabled
+        ) {
+          try {
+            await check.check()
+            log.debug(`${platform} ${check.feature} permissions verified`)
+          } catch {
+            const errorMessage = `${platform}: ${check.warningMessage}`
+            log.setFailed(errorMessage)
+            throw new Error(errorMessage)
+          }
         }
       }
-    }
-
-    core.endGroup()
+    })
   }
 }

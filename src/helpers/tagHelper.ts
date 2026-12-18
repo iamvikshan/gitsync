@@ -1,7 +1,10 @@
-import * as core from '@actions/core'
+import { createLogger } from '../utils/logger'
+
 import { Repository, Config, Tag } from '../../types'
 import { GitHub } from '@actions/github/lib/utils'
 import { Gitlab } from '@gitbeaker/core'
+
+const log = createLogger('tags')
 
 type PlatformClient = InstanceType<typeof GitHub> | Gitlab
 type PlatformType = 'github' | 'gitlab'
@@ -47,7 +50,7 @@ export class TagHelper {
 
     try {
       const octokit = this.client as InstanceType<typeof GitHub>
-      core.info('\x1b[36m🏷 Fetching GitHub Tags...\x1b[0m')
+      log.debug('fetching GitHub tags')
 
       const { data: tags } = await octokit.rest.repos.listTags({
         ...this.repo,
@@ -72,8 +75,8 @@ export class TagHelper {
               commitSha: tag.commit.sha,
             }
           } catch (error) {
-            core.warning(
-              `\x1b[33m⚠️ Failed to process tag ${tag.name}: ${error instanceof Error ? error.message : String(error)}\x1b[0m`,
+            log.warning(
+              `failed to process tag ${tag.name}: ${error instanceof Error ? error.message : String(error)}`,
             )
             return {
               name: tag.name,
@@ -84,11 +87,11 @@ export class TagHelper {
         }),
       )
 
-      core.info(`\x1b[32m✓ Tags Fetched: ${processedTags.length} tags\x1b[0m`)
+      log.debug(`fetched ${processedTags.length} GitHub tags`)
       return processedTags
     } catch (error) {
-      core.warning(
-        `\x1b[31m❌ Failed to Fetch GitHub Tags: ${error instanceof Error ? error.message : String(error)}\x1b[0m`,
+      log.warning(
+        `failed to fetch GitHub tags: ${error instanceof Error ? error.message : String(error)}`,
       )
       return []
     }
@@ -101,7 +104,7 @@ export class TagHelper {
 
     try {
       const gitlab = this.client as Gitlab
-      core.info('\x1b[36m🏷 Fetching GitLab Tags...\x1b[0m')
+      log.debug('fetching GitLab tags')
 
       const projectId = await this.getProjectId!()
       const tags = await gitlab.Tags.all(projectId)
@@ -111,7 +114,7 @@ export class TagHelper {
         const match = apiUrl.match(/projects\/(.+?)\/repository/)
         if (match) {
           this.repoPath = decodeURIComponent(match[1])
-          core.debug(`Extracted repo path: ${this.repoPath}`)
+          log.debug(`Extracted repo path: ${this.repoPath}`)
         }
       }
 
@@ -126,11 +129,11 @@ export class TagHelper {
         }),
       )
 
-      core.info(`\x1b[32m✓ Tags Fetched: ${processedTags.length} tags\x1b[0m`)
+      log.debug(`fetched ${processedTags.length} GitLab tags`)
       return processedTags
     } catch (error) {
-      core.warning(
-        `\x1b[31m❌ Failed to Fetch GitLab Tags: ${error instanceof Error ? error.message : String(error)}\x1b[0m`,
+      log.warning(
+        `failed to fetch GitLab tags: ${error instanceof Error ? error.message : String(error)}`,
       )
       return []
     }
@@ -242,7 +245,7 @@ export class TagHelper {
       try {
         await gitlab.Tags.remove(projectId, tag.name)
       } catch (error) {
-        core.debug(`Tag ${tag.name} does not exist, will create new one`)
+        log.debug(`Tag ${tag.name} does not exist, will create new one`)
       }
 
       await gitlab.Tags.create(projectId, tag.name, tag.commitSha)

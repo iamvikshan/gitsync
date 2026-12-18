@@ -1,8 +1,11 @@
-import * as core from '@actions/core'
+import { createLogger } from '../utils/logger'
+
 import { GitHubClient } from '../structures/GitHub'
 import { GitLabClient } from '../structures/GitLab'
 import { Release, ReleaseConfig } from '../../types'
 import { TimelineManager } from '@utils/timelineUtils'
+
+const log = createLogger('releases')
 
 interface ReleaseAnalysis {
   release: Release
@@ -24,7 +27,7 @@ function logEnhancedSyncPlan(plan: ReleaseSyncPlan): void {
   const totalActions = plan.toCreate.length + plan.toUpdate.length
 
   if (totalActions === 0) {
-    core.info('✅ All releases are already in sync')
+    log.info('already in sync')
     return
   }
 
@@ -35,48 +38,46 @@ function logEnhancedSyncPlan(plan: ReleaseSyncPlan): void {
   if (plan.toUpdate.length > 0)
     actions.push(`Update ${plan.toUpdate.length} releases`)
 
-  core.info(`📊 Release Sync Plan: ${actions.join(', ')}`)
+  log.info(`plan: ${actions.join(', ').toLowerCase()}`)
 
   // Group detailed logs under collapsible sections
   if (plan.toSkip.length > 0) {
-    core.startGroup('📋 Detailed Analysis')
+    log.debugGroup('detailed analysis', () => {
+      // Log what we're doing first
+      if (plan.toCreate.length > 0) {
+        log.debug('Creating releases:')
+        plan.toCreate.forEach(analysis => {
+          log.debug(`  • ${analysis.release.tag}: ${analysis.reason}`)
+        })
+      }
 
-    // Log what we're doing first
-    if (plan.toCreate.length > 0) {
-      core.info('🆕 Creating releases:')
-      plan.toCreate.forEach(analysis => {
-        core.info(`  • ${analysis.release.tag}: ${analysis.reason}`)
-      })
-    }
+      if (plan.toUpdate.length > 0) {
+        log.debug('Updating releases:')
+        plan.toUpdate.forEach(analysis => {
+          log.debug(`  • ${analysis.release.tag}: ${analysis.reason}`)
+        })
+      }
 
-    if (plan.toUpdate.length > 0) {
-      core.info('🔄 Updating releases:')
-      plan.toUpdate.forEach(analysis => {
-        core.info(`  • ${analysis.release.tag}: ${analysis.reason}`)
-      })
-    }
+      // Then log what we're skipping and why
+      const skippedWithMissingCommits = plan.toSkip.filter(a => !a.commitExists)
+      if (skippedWithMissingCommits.length > 0) {
+        log.debug('Skipping releases (missing commits):')
+        skippedWithMissingCommits.forEach(analysis => {
+          log.debug(`  • ${analysis.release.tag}: ${analysis.reason}`)
+        })
+      }
 
-    // Then log what we're skipping and why
-    const skippedWithMissingCommits = plan.toSkip.filter(a => !a.commitExists)
-    if (skippedWithMissingCommits.length > 0) {
-      core.info('⏭️ Skipping releases (missing commits):')
-      skippedWithMissingCommits.forEach(analysis => {
-        core.info(`  • ${analysis.release.tag}: ${analysis.reason}`)
-      })
-    }
-
-    // Special handling notifications
-    const latestReleaseActions = [...plan.toCreate, ...plan.toUpdate].filter(
-      a => a.isLatest,
-    )
-    if (latestReleaseActions.length > 0) {
-      core.info('🎯 Latest release special handling:')
-      latestReleaseActions.forEach(analysis => {
-        core.info(`  • ${analysis.release.tag}: ${analysis.strategy}`)
-      })
-    }
-
-    core.endGroup()
+      // Special handling notifications
+      const latestReleaseActions = [...plan.toCreate, ...plan.toUpdate].filter(
+        a => a.isLatest,
+      )
+      if (latestReleaseActions.length > 0) {
+        log.debug('Latest release special handling:')
+        latestReleaseActions.forEach(analysis => {
+          log.debug(`  • ${analysis.release.tag}: ${analysis.strategy}`)
+        })
+      }
+    })
   }
 }
 
@@ -127,8 +128,8 @@ async function analyzeReleases(
             'main',
           )
           if (equivalentCommitSha) {
-            core.info(
-              `🔍 Found equivalent commit for release ${sourceRelease.tag}: ${equivalentCommitSha}`,
+            log.debug(
+              `Found equivalent commit for release ${sourceRelease.tag}: ${equivalentCommitSha}`,
             )
           }
         }
@@ -272,11 +273,11 @@ export async function syncReleases(
     const releaseConfig =
       source.config.github.sync?.releases || source.config.gitlab.sync?.releases
     if (!releaseConfig) {
-      core.warning('No release configuration found, using defaults')
+      log.warning('No release configuration found, using defaults')
       return []
     }
 
-    core.info('\n🔍 Release Sync Analysis:')
+    log.debug('analyzing releases')
 
     // Use enhanced analysis
     const syncPlan = await analyzeReleases(
@@ -292,7 +293,7 @@ export async function syncReleases(
     // Combine releases that need action
     const releasesToSync = [...syncPlan.toCreate, ...syncPlan.toUpdate]
 
-    core.info(`Found ${releasesToSync.length} releases to sync`)
+    log.debug(`found ${releasesToSync.length} releases to sync`)
 
     // Process releases in parallel with controlled concurrency
     const BATCH_SIZE = 3 // Process 3 releases at a time to avoid rate limits
@@ -316,18 +317,18 @@ export async function syncReleases(
                 targetBranches.find(b => b.name === 'main') || targetBranches[0]
               if (mainBranch) {
                 releaseToSync.commitSha = mainBranch.sha
-                core.info(
-                  `🎯 Pointing release ${release.tag} to latest commit: ${mainBranch.sha}`,
+                log.debug(
+                  `Pointing release ${release.tag} to latest commit: ${mainBranch.sha}`,
                 )
               }
             }
 
             if (analysis.action === 'update') {
               await target.updateRelease(releaseToSync)
-              core.info(`Updated release ${release.tag}`)
+              log.info(`updated release ${release.tag}`)
             } else {
               await target.createRelease(releaseToSync)
-              core.info(`Created release ${release.tag}`)
+              log.info(`created release ${release.tag}`)
             }
 
             if (release.assets.length > 0 && releaseConfig.includeAssets) {
@@ -337,7 +338,7 @@ export async function syncReleases(
           } catch (error) {
             const errorMessage =
               error instanceof Error ? error.message : String(error)
-            core.warning(
+            log.warning(
               `Failed to sync release ${analysis.release.tag}: ${errorMessage}`,
             )
             return {
@@ -360,20 +361,18 @@ export async function syncReleases(
       )
 
       if (successful.length > 0) {
-        core.info(
-          `✓ Batch completed: ${successful.length} releases synced successfully`,
+        log.debug(
+          `Batch completed: ${successful.length} releases synced successfully`,
         )
       }
       if (failed.length > 0) {
-        core.warning(
-          `⚠️ Batch issues: ${failed.length} releases failed to sync`,
-        )
+        log.warning(`Batch issues: ${failed.length} releases failed to sync`)
       }
     }
 
     return releasesToSync
   } catch (error) {
-    core.error(
+    log.error(
       `Failed to sync releases: ${error instanceof Error ? error.message : String(error)}`,
     )
     return []
@@ -388,8 +387,8 @@ async function syncReleaseAssets(
   try {
     if (release.assets.length === 0) return
 
-    core.info(
-      `📦 Syncing ${release.assets.length} assets for release ${release.tag}`,
+    log.debug(
+      `Syncing ${release.assets.length} assets for release ${release.tag}`,
     )
 
     // Process assets in parallel with controlled concurrency
@@ -404,26 +403,26 @@ async function syncReleaseAssets(
       const batchResults = await Promise.allSettled(
         batch.map(async asset => {
           try {
-            core.info(
-              `⬇️ Downloading asset: ${asset.name} (${formatFileSize(asset.size || 0)})`,
+            log.debug(
+              `downloading asset: ${asset.name} (${formatFileSize(asset.size || 0)})`,
             )
             const assetContent = await source.downloadReleaseAsset(
               release.id,
               asset,
             )
 
-            core.info(`⬆️ Uploading asset: ${asset.name}`)
+            log.debug(`uploading asset ${asset.name}`)
             await target.uploadReleaseAsset(release.id, asset, assetContent)
 
             processedCount++
-            core.info(
-              `✓ Synced asset ${asset.name} (${processedCount}/${release.assets.length})`,
+            log.debug(
+              `Synced asset ${asset.name} (${processedCount}/${release.assets.length})`,
             )
             return { name: asset.name, status: 'success' }
           } catch (error) {
             const errorMessage =
               error instanceof Error ? error.message : String(error)
-            core.warning(`Failed to sync asset ${asset.name}: ${errorMessage}`)
+            log.warning(`Failed to sync asset ${asset.name}: ${errorMessage}`)
             return { name: asset.name, status: 'failed', error: errorMessage }
           }
         }),
@@ -440,18 +439,18 @@ async function syncReleaseAssets(
       )
 
       if (successful.length > 0) {
-        core.info(
-          `✅ ${successful.length} assets synced successfully in this batch`,
+        log.debug(
+          `${successful.length} assets synced successfully in this batch`,
         )
       }
       if (failed.length > 0) {
-        core.warning(`⚠️ ${failed.length} assets failed in this batch`)
+        log.warning(`${failed.length} assets failed in this batch`)
       }
     }
 
-    core.info(`📦 Completed syncing assets for release ${release.tag}`)
+    log.debug(`completed syncing assets for release ${release.tag}`)
   } catch (error) {
-    core.warning(
+    log.warning(
       `Failed to sync assets for release ${release.tag}: ${error instanceof Error ? error.message : String(error)}`,
     )
   }
