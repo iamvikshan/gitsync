@@ -7,6 +7,11 @@ import { Gitlab } from '@gitbeaker/core'
 type PlatformClient = InstanceType<typeof GitHub> | Gitlab
 type PlatformType = 'github' | 'gitlab'
 
+import {
+  GITHUB_FETCH_CONCURRENCY,
+  mapWithConcurrency,
+} from '../utils/concurrency'
+
 export class PullRequestHelper {
   constructor(
     private client: PlatformClient,
@@ -14,6 +19,7 @@ export class PullRequestHelper {
     private repo: Repository,
     private config: Config,
     private getProjectId?: () => Promise<number>,
+    private getRepoUrl?: () => Promise<string>,
   ) {}
 
   private isPullRequestSyncActive(): boolean {
@@ -55,28 +61,34 @@ export class PullRequestHelper {
       const octokit = this.client as InstanceType<typeof GitHub>
       core.info('\x1b[36m🔀 Fetching GitHub Pull Requests...\x1b[0m')
 
-      const { data: prs } = await octokit.rest.pulls.list({
+      const prs = await octokit.paginate(octokit.rest.pulls.list, {
         ...this.repo,
         state: 'all',
+        per_page: 100,
       })
 
       const shouldFetchComments =
         options?.includeComments ?? this.isPullRequestCommentSyncActive()
-      const processedPRs: PullRequest[] = await Promise.all(
-        prs.map(async (pr): Promise<PullRequest> => {
+      const processedPRs: PullRequest[] = await mapWithConcurrency(
+        prs,
+        GITHUB_FETCH_CONCURRENCY,
+        async (pr): Promise<PullRequest> => {
           const comments = shouldFetchComments
-            ? (
-                await octokit.rest.issues.listComments({
-                  ...this.repo,
-                  issue_number: pr.number,
-                })
-              ).data
+            ? await octokit.paginate(octokit.rest.issues.listComments, {
+                ...this.repo,
+                issue_number: pr.number,
+                per_page: 100,
+              })
             : []
 
-          const { data: reviews } = await octokit.rest.pulls.listReviews({
-            ...this.repo,
-            pull_number: pr.number,
-          })
+          const reviews = await octokit.paginate(
+            octokit.rest.pulls.listReviews,
+            {
+              ...this.repo,
+              pull_number: pr.number,
+              per_page: 100,
+            },
+          )
 
           return {
             id: pr.id,
@@ -96,6 +108,8 @@ export class PullRequestHelper {
               body: comment.body || '',
               author: comment.user?.login || '',
               createdAt: comment.created_at,
+              updatedAt: comment.updated_at,
+              sourceUrl: comment.html_url,
             })),
             reviews: reviews.map((review): Review => ({
               id: review.id,
@@ -108,7 +122,7 @@ export class PullRequestHelper {
               createdAt: review.submitted_at || '',
             })),
           }
-        }),
+        },
       )
 
       core.info(
@@ -143,6 +157,11 @@ export class PullRequestHelper {
       const shouldFetchComments =
         options?.includeComments ?? this.isPullRequestCommentSyncActive()
 
+      let resolvedRepoUrl: string | null = null
+      if (shouldFetchComments && mrs.length > 0) {
+        resolvedRepoUrl = await this.resolveGitLabRepoUrlOnce()
+      }
+
       const processedPRs = await Promise.all(
         mrs.map(
           async (mr: {
@@ -156,7 +175,11 @@ export class PullRequestHelper {
             state: string
           }) => {
             const comments = shouldFetchComments
-              ? await gitlab.MergeRequestNotes.all(projectId, mr.iid)
+              ? await this.fetchGitLabMergeRequestComments(
+                  projectId,
+                  mr.iid,
+                  resolvedRepoUrl,
+                )
               : []
 
             return {
@@ -172,12 +195,7 @@ export class PullRequestHelper {
                 : mr.state === 'opened'
                   ? 'open'
                   : 'closed') as 'open' | 'closed' | 'merged',
-              comments: comments.map((comment): Comment => ({
-                id: comment.id,
-                body: comment.body || '',
-                author: comment.author?.username || comment.author?.name || '',
-                createdAt: String(comment.created_at),
-              })),
+              comments,
             }
           },
         ),
@@ -195,7 +213,7 @@ export class PullRequestHelper {
     }
   }
 
-  async createPullRequest(pr: PullRequest): Promise<void> {
+  async createPullRequest(pr: PullRequest): Promise<number | undefined> {
     if (this.platform === 'github') {
       return this.createGitHubPullRequest(pr)
     } else {
@@ -203,7 +221,9 @@ export class PullRequestHelper {
     }
   }
 
-  private async createGitHubPullRequest(pr: PullRequest): Promise<void> {
+  private async createGitHubPullRequest(
+    pr: PullRequest,
+  ): Promise<number | undefined> {
     try {
       const octokit = this.client as InstanceType<typeof GitHub>
       const { data: newPR } = await octokit.rest.pulls.create({
@@ -224,15 +244,7 @@ export class PullRequestHelper {
         })
       }
 
-      if (pr.comments) {
-        for (const comment of pr.comments) {
-          await octokit.rest.issues.createComment({
-            ...this.repo,
-            issue_number: newPR.number,
-            body: comment.body,
-          })
-        }
-      }
+      return newPR.number
     } catch (error) {
       throw new Error(
         `Failed to create PR: ${error instanceof Error ? error.message : String(error)}`,
@@ -241,7 +253,9 @@ export class PullRequestHelper {
     }
   }
 
-  private async createGitLabMergeRequest(pr: PullRequest): Promise<void> {
+  private async createGitLabMergeRequest(
+    pr: PullRequest,
+  ): Promise<number | undefined> {
     try {
       const gitlab = this.client as Gitlab
       const projectId = await this.getProjectId!()
@@ -268,11 +282,7 @@ export class PullRequestHelper {
         })
       }
 
-      if (pr.comments) {
-        for (const comment of pr.comments) {
-          await gitlab.MergeRequestNotes.create(projectId, mr.iid, comment.body)
-        }
-      }
+      return mr.iid
     } catch (error) {
       throw new Error(
         `Failed to create MR: ${error instanceof Error ? error.message : String(error)}`,
@@ -286,6 +296,33 @@ export class PullRequestHelper {
       return this.updateGitHubPullRequest(number, pr)
     } else {
       return this.updateGitLabMergeRequest(number, pr)
+    }
+  }
+
+  async updatePullRequestDescription(
+    number: number,
+    description: string,
+  ): Promise<void> {
+    try {
+      if (this.platform === 'github') {
+        const octokit = this.client as InstanceType<typeof GitHub>
+        await octokit.rest.pulls.update({
+          ...this.repo,
+          pull_number: number,
+          body: description,
+        })
+      } else {
+        const gitlab = this.client as Gitlab
+        const projectId = await this.getProjectId!()
+        await gitlab.MergeRequests.edit(projectId, number, { description })
+      }
+    } catch (error) {
+      throw new Error(
+        `Failed to update PR/MR #${number} description: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+        { cause: error },
+      )
     }
   }
 
@@ -424,6 +461,201 @@ export class PullRequestHelper {
         `Failed to close MR: ${error instanceof Error ? error.message : String(error)}`,
         { cause: error },
       )
+    }
+  }
+
+  async fetchPullRequestComments(prNumber: number): Promise<Comment[]> {
+    if (this.platform === 'github') {
+      return this.fetchGitHubPullRequestComments(prNumber)
+    } else {
+      const projectId = await this.getProjectId!()
+      return this.fetchGitLabMergeRequestComments(projectId, prNumber)
+    }
+  }
+
+  async fetchPullRequestCommentsStrict(
+    prNumber: number,
+    options?: { includeSourceUrl?: boolean },
+  ): Promise<Comment[]> {
+    const includeSourceUrl = options?.includeSourceUrl ?? false
+    if (this.platform === 'github') {
+      return this.fetchGitHubPullRequestCommentsStrict(prNumber)
+    } else {
+      const projectId = await this.getProjectId!()
+      return this.fetchGitLabMergeRequestCommentsStrict(
+        projectId,
+        prNumber,
+        includeSourceUrl ? undefined : null,
+      )
+    }
+  }
+
+  private async fetchGitHubPullRequestCommentsStrict(
+    prNumber: number,
+  ): Promise<Comment[]> {
+    const octokit = this.client as InstanceType<typeof GitHub>
+    const comments = await octokit.paginate(octokit.rest.issues.listComments, {
+      ...this.repo,
+      issue_number: prNumber,
+      per_page: 100,
+    })
+
+    return comments.map((comment): Comment => ({
+      id: comment.id,
+      body: comment.body ?? '',
+      author: comment.user?.login ?? '',
+      createdAt: comment.created_at,
+      updatedAt: comment.updated_at,
+      sourceUrl: comment.html_url,
+    }))
+  }
+
+  private async fetchGitHubPullRequestComments(
+    prNumber: number,
+  ): Promise<Comment[]> {
+    try {
+      return await this.fetchGitHubPullRequestCommentsStrict(prNumber)
+    } catch (error) {
+      core.warning(
+        `Failed to fetch comments for PR #${prNumber}: ${error instanceof Error ? error.message : String(error)}`,
+      )
+      return []
+    }
+  }
+
+  private async resolveGitLabRepoUrlOnce(): Promise<string | null> {
+    if (this.getRepoUrl) {
+      try {
+        return await this.getRepoUrl()
+      } catch (urlError) {
+        core.warning(
+          `Failed to resolve GitLab repository URL for MR comments: ${
+            urlError instanceof Error ? urlError.message : String(urlError)
+          }`,
+        )
+        return null
+      }
+    }
+    if (this.config.gitlab.owner && this.config.gitlab.repo) {
+      const fallbackHost = (
+        this.config.gitlab.host || 'https://gitlab.com'
+      ).replace(/\/+$/, '')
+      return `${fallbackHost}/${this.config.gitlab.owner}/${this.config.gitlab.repo}`
+    }
+    return null
+  }
+
+  private async fetchGitLabMergeRequestCommentsStrict(
+    projectId: number,
+    mrIid: number,
+    preResolvedRepoUrl?: string | null,
+  ): Promise<Comment[]> {
+    const gitlab = this.client as Gitlab
+    const notes = await gitlab.MergeRequestNotes.all(projectId, mrIid)
+    const repoUrl =
+      preResolvedRepoUrl !== undefined
+        ? preResolvedRepoUrl || undefined
+        : (await this.resolveGitLabRepoUrlOnce()) || undefined
+
+    return notes
+      .filter(note => !note.system)
+      .map((note): Comment => ({
+        id: note.id,
+        body: note.body || '',
+        author: note.author?.username || note.author?.name || '',
+        createdAt: String(note.created_at),
+        updatedAt: String(note.updated_at),
+        ...(repoUrl
+          ? {
+              sourceUrl: `${repoUrl}/-/merge_requests/${mrIid}#note_${note.id}`,
+            }
+          : {}),
+      }))
+  }
+
+  private async fetchGitLabMergeRequestComments(
+    projectId: number,
+    mrIid: number,
+    preResolvedRepoUrl?: string | null,
+  ): Promise<Comment[]> {
+    try {
+      return await this.fetchGitLabMergeRequestCommentsStrict(
+        projectId,
+        mrIid,
+        preResolvedRepoUrl,
+      )
+    } catch (error) {
+      core.warning(
+        `Failed to fetch comments for MR #${mrIid}: ${error instanceof Error ? error.message : String(error)}`,
+      )
+      return []
+    }
+  }
+
+  async createPullRequestComment(
+    prNumber: number,
+    body: string,
+  ): Promise<void> {
+    if (this.platform === 'github') {
+      try {
+        const octokit = this.client as InstanceType<typeof GitHub>
+        await octokit.rest.issues.createComment({
+          ...this.repo,
+          issue_number: prNumber,
+          body,
+        })
+      } catch (error) {
+        throw new Error(
+          `Failed to create comment on PR #${prNumber}: ${error instanceof Error ? error.message : String(error)}`,
+          { cause: error },
+        )
+      }
+    } else {
+      try {
+        const gitlab = this.client as Gitlab
+        const projectId = await this.getProjectId!()
+        await gitlab.MergeRequestNotes.create(projectId, prNumber, body)
+      } catch (error) {
+        throw new Error(
+          `Failed to create comment on MR #${prNumber}: ${error instanceof Error ? error.message : String(error)}`,
+          { cause: error },
+        )
+      }
+    }
+  }
+
+  async updatePullRequestComment(
+    prNumber: number,
+    commentId: number,
+    body: string,
+  ): Promise<void> {
+    if (this.platform === 'github') {
+      try {
+        const octokit = this.client as InstanceType<typeof GitHub>
+        await octokit.rest.issues.updateComment({
+          ...this.repo,
+          comment_id: commentId,
+          body,
+        })
+      } catch (error) {
+        throw new Error(
+          `Failed to update comment #${commentId} on PR #${prNumber}: ${error instanceof Error ? error.message : String(error)}`,
+          { cause: error },
+        )
+      }
+    } else {
+      try {
+        const gitlab = this.client as Gitlab
+        const projectId = await this.getProjectId!()
+        await gitlab.MergeRequestNotes.edit(projectId, prNumber, commentId, {
+          body,
+        })
+      } catch (error) {
+        throw new Error(
+          `Failed to update comment #${commentId} on MR #${prNumber}: ${error instanceof Error ? error.message : String(error)}`,
+          { cause: error },
+        )
+      }
     }
   }
 }

@@ -166,12 +166,19 @@ export class GitHubClient implements IClient {
     return this.pullRequest.syncPullRequests(options)
   }
 
-  async createPullRequest(pr: PullRequest): Promise<void> {
+  async createPullRequest(pr: PullRequest): Promise<number | undefined> {
     return this.pullRequest.createPullRequest(pr)
   }
 
   async updatePullRequest(number: number, pr: PullRequest): Promise<void> {
     return this.pullRequest.updatePullRequest(number, pr)
+  }
+
+  async updatePullRequestDescription(
+    number: number,
+    description: string,
+  ): Promise<void> {
+    return this.pullRequest.updatePullRequestDescription(number, description)
   }
 
   async closePullRequest(number: number): Promise<void> {
@@ -183,7 +190,7 @@ export class GitHubClient implements IClient {
     return this.issue.syncIssues(options)
   }
 
-  async createIssue(issue: Issue): Promise<void> {
+  async createIssue(issue: Issue): Promise<number | undefined> {
     return this.issue.createIssue(issue)
   }
 

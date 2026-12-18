@@ -8,6 +8,11 @@ import { Gitlab } from '@gitbeaker/core'
 type PlatformClient = InstanceType<typeof GitHub> | Gitlab
 type PlatformType = 'github' | 'gitlab'
 
+import {
+  GITHUB_FETCH_CONCURRENCY,
+  mapWithConcurrency,
+} from '../utils/concurrency'
+
 export class IssueHelper {
   constructor(
     private client: PlatformClient,
@@ -55,7 +60,7 @@ export class IssueHelper {
       const octokit = this.client as InstanceType<typeof GitHub>
       core.info('\x1b[36m❗ Fetching GitHub Issues...\x1b[0m')
 
-      const { data: issues } = await octokit.rest.issues.listForRepo({
+      const issues = await octokit.paginate(octokit.rest.issues.listForRepo, {
         ...this.repo,
         state: 'all',
         per_page: 100,
@@ -64,29 +69,30 @@ export class IssueHelper {
       const shouldFetchComments =
         options?.includeComments ?? this.isIssueCommentSyncActive()
 
-      const processedIssues: Issue[] = await Promise.all(
-        issues
-          .filter(issue => !issue.pull_request)
-          .map(async (issue): Promise<Issue> => {
-            let comments: Comment[] = []
+      const filteredIssues = issues.filter(issue => !issue.pull_request)
+      const processedIssues: Issue[] = await mapWithConcurrency(
+        filteredIssues,
+        GITHUB_FETCH_CONCURRENCY,
+        async (issue): Promise<Issue> => {
+          let comments: Comment[] = []
 
-            if (shouldFetchComments) {
-              comments = await this.fetchGitHubIssueComments(issue.number)
-            }
+          if (shouldFetchComments) {
+            comments = await this.fetchGitHubIssueComments(issue.number)
+          }
 
-            const rawLabels = issue.labels.map(label =>
-              typeof label === 'string' ? label : (label.name ?? ''),
-            )
+          const rawLabels = issue.labels.map(label =>
+            typeof label === 'string' ? label : (label.name ?? ''),
+          )
 
-            return {
-              title: issue.title,
-              body: issue.body || '',
-              labels: LabelHelper.combineLabels(rawLabels, 'github'),
-              number: issue.number,
-              state: issue.state === 'closed' ? 'closed' : 'open',
-              comments,
-            }
-          }),
+          return {
+            title: issue.title,
+            body: issue.body || '',
+            labels: LabelHelper.combineLabels(rawLabels, 'github'),
+            number: issue.number,
+            state: issue.state === 'closed' ? 'closed' : 'open',
+            comments,
+          }
+        },
       )
 
       core.info(
@@ -176,25 +182,48 @@ export class IssueHelper {
     }
   }
 
+  async fetchIssueCommentsStrict(
+    issueNumber: number,
+    options?: { includeSourceUrl?: boolean },
+  ): Promise<Comment[]> {
+    const includeSourceUrl = options?.includeSourceUrl ?? false
+    if (this.platform === 'github') {
+      return this.fetchGitHubIssueCommentsStrict(issueNumber)
+    } else {
+      const projectId = await this.getProjectId!()
+      return this.fetchGitLabIssueCommentsStrict(
+        projectId,
+        issueNumber,
+        includeSourceUrl ? undefined : null,
+      )
+    }
+  }
+
+  private async fetchGitHubIssueCommentsStrict(
+    issueNumber: number,
+  ): Promise<Comment[]> {
+    const octokit = this.client as InstanceType<typeof GitHub>
+    const comments = await octokit.paginate(octokit.rest.issues.listComments, {
+      ...this.repo,
+      issue_number: issueNumber,
+      per_page: 100,
+    })
+
+    return comments.map((comment): Comment => ({
+      id: comment.id,
+      body: comment.body ?? '',
+      author: comment.user?.login ?? '',
+      createdAt: comment.created_at,
+      updatedAt: comment.updated_at,
+      sourceUrl: comment.html_url,
+    }))
+  }
+
   private async fetchGitHubIssueComments(
     issueNumber: number,
   ): Promise<Comment[]> {
     try {
-      const octokit = this.client as InstanceType<typeof GitHub>
-      const { data: comments } = await octokit.rest.issues.listComments({
-        ...this.repo,
-        issue_number: issueNumber,
-        per_page: 100,
-      })
-
-      return comments.map((comment): Comment => ({
-        id: comment.id,
-        body: comment.body ?? '',
-        author: comment.user?.login ?? '',
-        createdAt: comment.created_at,
-        updatedAt: comment.updated_at,
-        sourceUrl: comment.html_url,
-      }))
+      return await this.fetchGitHubIssueCommentsStrict(issueNumber)
     } catch (error) {
       core.warning(
         `Failed to fetch comments for issue #${issueNumber}: ${error instanceof Error ? error.message : String(error)}`,
@@ -225,31 +254,43 @@ export class IssueHelper {
     return null
   }
 
+  private async fetchGitLabIssueCommentsStrict(
+    projectId: number,
+    issueIid: number,
+    preResolvedRepoUrl?: string | null,
+  ): Promise<Comment[]> {
+    const gitlab = this.client as Gitlab
+    const notes = await gitlab.IssueNotes.all(projectId, issueIid)
+    const repoUrl =
+      preResolvedRepoUrl !== undefined
+        ? preResolvedRepoUrl || undefined
+        : (await this.resolveGitLabRepoUrlOnce()) || undefined
+
+    return notes
+      .filter(note => !note.system)
+      .map((note): Comment => ({
+        id: note.id,
+        body: note.body || '',
+        author: note.author?.username || '',
+        createdAt: String(note.created_at),
+        updatedAt: String(note.updated_at),
+        ...(repoUrl
+          ? { sourceUrl: `${repoUrl}/-/issues/${issueIid}#note_${note.id}` }
+          : {}),
+      }))
+  }
+
   private async fetchGitLabIssueComments(
     projectId: number,
     issueIid: number,
     preResolvedRepoUrl?: string | null,
   ): Promise<Comment[]> {
     try {
-      const gitlab = this.client as Gitlab
-      const notes = await gitlab.IssueNotes.all(projectId, issueIid)
-      const repoUrl =
-        preResolvedRepoUrl !== undefined
-          ? preResolvedRepoUrl || undefined
-          : (await this.resolveGitLabRepoUrlOnce()) || undefined
-
-      return notes
-        .filter(note => !note.system)
-        .map((note): Comment => ({
-          id: note.id,
-          body: note.body || '',
-          author: note.author?.username || '',
-          createdAt: String(note.created_at),
-          updatedAt: String(note.updated_at),
-          ...(repoUrl
-            ? { sourceUrl: `${repoUrl}/-/issues/${issueIid}#note_${note.id}` }
-            : {}),
-        }))
+      return await this.fetchGitLabIssueCommentsStrict(
+        projectId,
+        issueIid,
+        preResolvedRepoUrl,
+      )
     } catch (error) {
       core.warning(
         `Failed to fetch comments for issue #${issueIid}: ${error instanceof Error ? error.message : String(error)}`,
@@ -258,7 +299,7 @@ export class IssueHelper {
     }
   }
 
-  async createIssue(issue: Issue): Promise<void> {
+  async createIssue(issue: Issue): Promise<number | undefined> {
     if (this.platform === 'github') {
       return this.createGitHubIssue(issue)
     } else {
@@ -266,18 +307,27 @@ export class IssueHelper {
     }
   }
 
-  private async createGitHubIssue(issue: Issue): Promise<void> {
+  private async createGitHubIssue(issue: Issue): Promise<number | undefined> {
     try {
       const octokit = this.client as InstanceType<typeof GitHub>
       const normalizedLabels = LabelHelper.combineLabels(issue.labels, 'github')
 
-      await octokit.rest.issues.create({
+      const { data: created } = await octokit.rest.issues.create({
         ...this.repo,
         title: issue.title,
         body: issue.body,
         labels: normalizedLabels,
-        state: issue.state,
       })
+
+      if (issue.state === 'closed' && created.number) {
+        await octokit.rest.issues.update({
+          ...this.repo,
+          issue_number: created.number,
+          state: 'closed',
+        })
+      }
+
+      return created.number
     } catch (error) {
       throw new Error(
         `Failed to create issue "${issue.title}": ${error instanceof Error ? error.message : String(error)}`,
@@ -286,7 +336,7 @@ export class IssueHelper {
     }
   }
 
-  private async createGitLabIssue(issue: Issue): Promise<void> {
+  private async createGitLabIssue(issue: Issue): Promise<number | undefined> {
     try {
       const gitlab = this.client as Gitlab
       const projectId = await this.getProjectId!()
@@ -303,6 +353,8 @@ export class IssueHelper {
           stateEvent: 'close',
         })
       }
+
+      return createdIssue.iid
     } catch (error) {
       throw new Error(
         `Failed to create issue "${issue.title}": ${error instanceof Error ? error.message : String(error)}`,
@@ -333,7 +385,7 @@ export class IssueHelper {
         title: issue.title,
         body: issue.body,
         labels: normalizedLabels,
-        state: issue.state,
+        ...(issue.state !== undefined && { state: issue.state }),
       })
     } catch (error) {
       throw new Error(
@@ -412,23 +464,14 @@ export class IssueHelper {
   }
 
   async updateIssueComment(
-    issueNumberOrCommentId: number,
-    commentIdOrBody: number | string,
-    body?: string,
+    issueNumber: number,
+    commentId: number,
+    body: string,
   ): Promise<void> {
     if (this.platform === 'github') {
-      // GitHub only needs commentId and body
-      return this.updateGitHubIssueComment(
-        issueNumberOrCommentId,
-        commentIdOrBody as string,
-      )
+      return this.updateGitHubIssueComment(commentId, body)
     } else {
-      // GitLab needs issueNumber, commentId, and body
-      return this.updateGitLabIssueComment(
-        issueNumberOrCommentId,
-        commentIdOrBody as number,
-        body!,
-      )
+      return this.updateGitLabIssueComment(issueNumber, commentId, body)
     }
   }
 

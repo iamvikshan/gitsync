@@ -86,6 +86,7 @@ export class GitLabClient implements IClient {
       this.repo,
       this.config,
       () => this.getProjectId(),
+      async () => (await this.resolveProjectInfo()).webUrl,
     )
     this.perms = new PermsHelper(
       this.gitlab,
@@ -348,6 +349,10 @@ export class GitLabClient implements IClient {
 
   async updatePullRequest(number: number, pr: PullRequest) {
     return this.mergeRequest.updatePullRequest(number, pr)
+  }
+
+  async updatePullRequestDescription(number: number, description: string) {
+    return this.mergeRequest.updatePullRequestDescription(number, description)
   }
 
   async closePullRequest(number: number) {
