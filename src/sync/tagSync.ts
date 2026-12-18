@@ -1,8 +1,9 @@
 import { createLogger } from '../utils/logger'
 
-const log = createLogger('tags')
 import { GitHubClient } from '../structures/GitHub'
 import { GitLabClient } from '../structures/GitLab'
+
+const log = createLogger('tags')
 
 export async function syncTags(
   source: GitHubClient | GitLabClient,
@@ -29,7 +30,11 @@ export async function syncTags(
       )
     })
 
-    log.info(`plan: sync ${tagsToSync.length} tags`)
+    if (tagsToSync.length > 0) {
+      log.info(`plan: sync ${tagsToSync.length} tags`)
+    } else {
+      log.debug('plan: sync 0 tags')
+    }
 
     for (const tag of tagsToSync) {
       try {

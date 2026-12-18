@@ -1,7 +1,5 @@
-import * as core from '@actions/core'
 import { createLogger } from '../utils/logger'
 
-const log = createLogger('prs')
 import { GitHubClient } from '../structures/GitHub'
 import { GitLabClient } from '../structures/GitLab'
 import { Comment, PullRequest } from '../../types'
@@ -23,6 +21,8 @@ import {
   migrateLegacyComments,
   migrateLegacyPullRequests,
 } from '../migrate/v1ToV2'
+
+const log = createLogger('prs')
 
 function findMatchingTargetPR(
   sourcePR: PullRequest,
@@ -201,120 +201,124 @@ export async function syncPullRequests(
       return sourcePRs
     }
 
-    core.startGroup('[prs] operations')
+    await log.group('operations', async () => {
+      const ambiguousTargetPRIds = collectAmbiguousSyncMetaIds(
+        targetPRs.map(target => target.description),
+        sourcePlatform,
+        'pr',
+      )
 
-    const ambiguousTargetPRIds = collectAmbiguousSyncMetaIds(
-      targetPRs.map(target => target.description),
-      sourcePlatform,
-      'pr',
-    )
+      for (const sourcePR of sourcePRs) {
+        try {
+          const targetPR = findMatchingTargetPR(
+            sourcePR,
+            targetPRs,
+            sourcePlatform,
+            targetPlatform,
+            allowReverseMeta,
+          )
 
-    for (const sourcePR of sourcePRs) {
-      try {
-        const targetPR = findMatchingTargetPR(
-          sourcePR,
-          targetPRs,
-          sourcePlatform,
-          targetPlatform,
-          allowReverseMeta,
-        )
-
-        if (!targetPR) {
-          const hasAmbiguousTarget =
-            sourcePR.number !== undefined &&
-            ambiguousTargetPRIds.has(sourcePR.number)
-          if (
-            hasAmbiguousTarget ||
-            (!parseSyncMeta(sourcePR.description) &&
-              hasAnySyncMeta(sourcePR.description, 'pr'))
-          ) {
-            log.debug(
-              `Skipping PR "${sourcePR.title}" due to ambiguous duplicate sync metadata`,
-            )
-            continue
-          }
-          log.info(`creating pr "${sourcePR.title}" (${sourcePR.state})`)
-          const prToCreate: PullRequest = {
-            ...sourcePR,
-            description: buildSyncedPRDescription(sourcePR, sourcePlatform),
-            comments: [],
-          }
-          const createdTargetNumber = await target.createPullRequest(prToCreate)
-
-          if (
-            commentSyncOptions.enabled &&
-            createdTargetNumber !== undefined &&
-            sourcePR.comments &&
-            sourcePR.comments.length > 0
-          ) {
-            await syncPRComments(
-              source,
-              target,
-              sourcePR,
-              createdTargetNumber,
-              {
-                isNewTarget: true,
-              },
-            )
-          }
-        } else {
-          try {
-            if (targetPR.state === 'merged') {
+          if (!targetPR) {
+            const hasAmbiguousTarget =
+              sourcePR.number !== undefined &&
+              ambiguousTargetPRIds.has(sourcePR.number)
+            if (
+              hasAmbiguousTarget ||
+              (!parseSyncMeta(sourcePR.description) &&
+                hasAnySyncMeta(sourcePR.description, 'pr'))
+            ) {
               log.debug(
-                `Skipping PR update for merged target PR #${targetPR.number}: ${sourcePR.title}`,
+                `Skipping PR "${sourcePR.title}" due to ambiguous duplicate sync metadata`,
               )
-            } else if (
-              sourcePR.state === 'merged' &&
-              targetPR.state === 'open'
-            ) {
-              log.info(`closing target pr "${sourcePR.title}" (source merged)`)
-              await target.closePullRequest(targetPR.number!)
-            } else if (
-              sourcePR.state === 'closed' &&
-              targetPR.state === 'open'
-            ) {
-              log.info(`closing pr "${sourcePR.title}" (open -> closed)`)
-              await target.closePullRequest(targetPR.number!)
-            } else if (needsUpdate(sourcePR, targetPR)) {
-              const reason = getUpdateReason(sourcePR, targetPR)
-              log.info(`updating pr "${sourcePR.title}": ${reason}`)
-              const prToUpdate: PullRequest = {
-                ...sourcePR,
-                description: buildSyncedPRDescription(sourcePR, sourcePlatform),
-              }
-              await target.updatePullRequest(targetPR.number!, prToUpdate)
-            } else {
-              log.debug(`Skipping PR: ${sourcePR.title} - already in sync`)
+              continue
             }
-          } catch (mutationError) {
-            log.warning(
-              `Failed to update target PR #${targetPR.number ?? 'unknown'} ("${sourcePR.title}"): ${
-                mutationError instanceof Error
-                  ? mutationError.message
-                  : String(mutationError)
-              }`,
-            )
-          }
+            log.info(`creating pr "${sourcePR.title}" (${sourcePR.state})`)
+            const prToCreate: PullRequest = {
+              ...sourcePR,
+              description: buildSyncedPRDescription(sourcePR, sourcePlatform),
+              comments: [],
+            }
+            const createdTargetNumber =
+              await target.createPullRequest(prToCreate)
 
-          if (
-            commentSyncOptions.enabled &&
-            targetPR.number !== undefined &&
-            sourcePR.comments &&
-            sourcePR.comments.length > 0
-          ) {
-            await syncPRComments(source, target, sourcePR, targetPR.number)
+            if (
+              commentSyncOptions.enabled &&
+              createdTargetNumber !== undefined &&
+              sourcePR.comments &&
+              sourcePR.comments.length > 0
+            ) {
+              await syncPRComments(
+                source,
+                target,
+                sourcePR,
+                createdTargetNumber,
+                {
+                  isNewTarget: true,
+                },
+              )
+            }
+          } else {
+            try {
+              if (targetPR.state === 'merged') {
+                log.debug(
+                  `Skipping PR update for merged target PR #${targetPR.number}: ${sourcePR.title}`,
+                )
+              } else if (
+                sourcePR.state === 'merged' &&
+                targetPR.state === 'open'
+              ) {
+                log.info(
+                  `closing target pr "${sourcePR.title}" (source merged)`,
+                )
+                await target.closePullRequest(targetPR.number!)
+              } else if (
+                sourcePR.state === 'closed' &&
+                targetPR.state === 'open'
+              ) {
+                log.info(`closing pr "${sourcePR.title}" (open -> closed)`)
+                await target.closePullRequest(targetPR.number!)
+              } else if (needsUpdate(sourcePR, targetPR)) {
+                const reason = getUpdateReason(sourcePR, targetPR)
+                log.info(`updating pr "${sourcePR.title}": ${reason}`)
+                const prToUpdate: PullRequest = {
+                  ...sourcePR,
+                  description: buildSyncedPRDescription(
+                    sourcePR,
+                    sourcePlatform,
+                  ),
+                }
+                await target.updatePullRequest(targetPR.number!, prToUpdate)
+              } else {
+                log.debug(`Skipping PR: ${sourcePR.title} - already in sync`)
+              }
+            } catch (mutationError) {
+              log.warning(
+                `Failed to update target PR #${targetPR.number ?? 'unknown'} ("${sourcePR.title}"): ${
+                  mutationError instanceof Error
+                    ? mutationError.message
+                    : String(mutationError)
+                }`,
+              )
+            }
+
+            if (
+              commentSyncOptions.enabled &&
+              targetPR.number !== undefined &&
+              sourcePR.comments &&
+              sourcePR.comments.length > 0
+            ) {
+              await syncPRComments(source, target, sourcePR, targetPR.number)
+            }
           }
+        } catch (prError) {
+          log.warning(
+            `Failed to process PR "${sourcePR.title}": ${
+              prError instanceof Error ? prError.message : String(prError)
+            }`,
+          )
         }
-      } catch (prError) {
-        log.warning(
-          `Failed to process PR "${sourcePR.title}": ${
-            prError instanceof Error ? prError.message : String(prError)
-          }`,
-        )
       }
-    }
-
-    core.endGroup()
+    })
     return sourcePRs
   } catch (error) {
     log.error(
@@ -486,8 +490,7 @@ export async function syncPRCommentsOnly(
     }
   }
 
-  core.startGroup('[prs] comment-only operations')
-  try {
+  await log.group('comment-only operations', async () => {
     for (const sourcePR of sourcePRs) {
       try {
         if (!sourcePR.comments || sourcePR.comments.length === 0) {
@@ -509,9 +512,7 @@ export async function syncPRCommentsOnly(
         )
       }
     }
-  } finally {
-    core.endGroup()
-  }
+  })
 }
 
 function needsUpdate(sourcePR: PullRequest, targetPR: PullRequest): boolean {
@@ -632,7 +633,7 @@ export async function syncPRComments(
     })
 
     if (migrationResult.skipSync) {
-      core.warning(
+      log.warning(
         `Skipping comment sync for PR #${targetPRNumber} due to ambiguous legacy comment without stable ID`,
       )
       return
@@ -650,7 +651,7 @@ export async function syncPRComments(
       return
     }
 
-    core.info(
+    log.info(
       `Syncing ${nativeComments.length} comments for PR "${sourcePR.title}" -> target #${targetPRNumber}`,
     )
 
@@ -695,7 +696,7 @@ export async function syncPRComments(
           sourceComment.id !== undefined &&
           ambiguousTargetCommentIds.has(sourceComment.id)
         ) {
-          core.debug(
+          log.debug(
             `Skipping comment #${sourceComment.id} on target PR #${targetPRNumber} due to ambiguous target sync metadata`,
           )
           continue

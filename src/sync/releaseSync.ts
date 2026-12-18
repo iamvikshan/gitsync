@@ -1,11 +1,11 @@
-import * as core from '@actions/core'
 import { createLogger } from '../utils/logger'
 
-const log = createLogger('releases')
 import { GitHubClient } from '../structures/GitHub'
 import { GitLabClient } from '../structures/GitLab'
 import { Release, ReleaseConfig } from '../../types'
 import { TimelineManager } from '@utils/timelineUtils'
+
+const log = createLogger('releases')
 
 interface ReleaseAnalysis {
   release: Release
@@ -42,44 +42,42 @@ function logEnhancedSyncPlan(plan: ReleaseSyncPlan): void {
 
   // Group detailed logs under collapsible sections
   if (plan.toSkip.length > 0) {
-    core.startGroup('[releases] detailed analysis')
+    log.debugGroup('detailed analysis', () => {
+      // Log what we're doing first
+      if (plan.toCreate.length > 0) {
+        log.debug('Creating releases:')
+        plan.toCreate.forEach(analysis => {
+          log.debug(`  • ${analysis.release.tag}: ${analysis.reason}`)
+        })
+      }
 
-    // Log what we're doing first
-    if (plan.toCreate.length > 0) {
-      log.debug('Creating releases:')
-      plan.toCreate.forEach(analysis => {
-        log.debug(`  • ${analysis.release.tag}: ${analysis.reason}`)
-      })
-    }
+      if (plan.toUpdate.length > 0) {
+        log.debug('Updating releases:')
+        plan.toUpdate.forEach(analysis => {
+          log.debug(`  • ${analysis.release.tag}: ${analysis.reason}`)
+        })
+      }
 
-    if (plan.toUpdate.length > 0) {
-      log.debug('Updating releases:')
-      plan.toUpdate.forEach(analysis => {
-        log.debug(`  • ${analysis.release.tag}: ${analysis.reason}`)
-      })
-    }
+      // Then log what we're skipping and why
+      const skippedWithMissingCommits = plan.toSkip.filter(a => !a.commitExists)
+      if (skippedWithMissingCommits.length > 0) {
+        log.debug('Skipping releases (missing commits):')
+        skippedWithMissingCommits.forEach(analysis => {
+          log.debug(`  • ${analysis.release.tag}: ${analysis.reason}`)
+        })
+      }
 
-    // Then log what we're skipping and why
-    const skippedWithMissingCommits = plan.toSkip.filter(a => !a.commitExists)
-    if (skippedWithMissingCommits.length > 0) {
-      log.debug('Skipping releases (missing commits):')
-      skippedWithMissingCommits.forEach(analysis => {
-        log.debug(`  • ${analysis.release.tag}: ${analysis.reason}`)
-      })
-    }
-
-    // Special handling notifications
-    const latestReleaseActions = [...plan.toCreate, ...plan.toUpdate].filter(
-      a => a.isLatest,
-    )
-    if (latestReleaseActions.length > 0) {
-      log.debug('Latest release special handling:')
-      latestReleaseActions.forEach(analysis => {
-        log.debug(`  • ${analysis.release.tag}: ${analysis.strategy}`)
-      })
-    }
-
-    core.endGroup()
+      // Special handling notifications
+      const latestReleaseActions = [...plan.toCreate, ...plan.toUpdate].filter(
+        a => a.isLatest,
+      )
+      if (latestReleaseActions.length > 0) {
+        log.debug('Latest release special handling:')
+        latestReleaseActions.forEach(analysis => {
+          log.debug(`  • ${analysis.release.tag}: ${analysis.strategy}`)
+        })
+      }
+    })
   }
 }
 

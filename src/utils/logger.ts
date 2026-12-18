@@ -7,6 +7,7 @@ export interface ScopedLogger {
   error(message: string): void
   setFailed(message: string): void
   group<T>(title: string, fn: () => Promise<T> | T): Promise<T>
+  debugGroup<T>(title: string, fn: () => T): T
 }
 
 export function createLogger(scope: string): ScopedLogger {
@@ -24,6 +25,31 @@ export function createLogger(scope: string): ScopedLogger {
         return await fn()
       } finally {
         core.endGroup()
+      }
+    },
+    debugGroup: <T>(title: string, fn: () => T): T => {
+      if (!core.isDebug()) {
+        return fn()
+      }
+      const closeGroup = () => core.endGroup()
+      core.startGroup(`${prefix} ${title}`)
+      let isAsync = false
+      try {
+        const result = fn()
+        if (
+          result !== null &&
+          (typeof result === 'object' || typeof result === 'function') &&
+          'then' in result &&
+          typeof (result as PromiseLike<unknown>).then === 'function'
+        ) {
+          isAsync = true
+          return Promise.resolve(result).finally(closeGroup) as T
+        }
+        return result
+      } finally {
+        if (!isAsync) {
+          closeGroup()
+        }
       }
     },
   }

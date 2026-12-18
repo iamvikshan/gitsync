@@ -1,7 +1,6 @@
 import * as core from '@actions/core'
 import { createLogger } from '../utils/logger'
 
-const log = createLogger('branches')
 import * as exec from '@actions/exec'
 import * as path from 'path'
 import * as fs from 'fs'
@@ -16,6 +15,8 @@ import {
 } from '@src/utils/gitAuth'
 import { GitHub } from '@actions/github/lib/utils'
 import { Gitlab } from '@gitbeaker/core'
+
+const log = createLogger('branches')
 
 type PlatformClient = InstanceType<typeof GitHub> | Gitlab
 type PlatformType = 'github' | 'gitlab'
@@ -134,7 +135,7 @@ export class BranchHelper {
           })
           lastCommitDate = commit.author.date
         } catch (error) {
-          core.debug(`Failed to get commit date for ${branch.name}: ${error}`)
+          log.debug(`Failed to get commit date for ${branch.name}: ${error}`)
         }
 
         return {
@@ -177,15 +178,15 @@ export class BranchHelper {
       try {
         const decodedPath = decodeURIComponent(repo.path_with_namespace)
         this.repoPath = decodedPath
-        core.debug(`Extracted repo path: ${this.repoPath}`)
+        log.debug(`Extracted repo path: ${this.repoPath}`)
       } catch (error) {
         const errMsg = (error && (error as Error).message) || String(error)
-        core.warning(
+        log.warning(
           `Failed to decode repository path 'path_with_namespace'. Falling back to update() repo path resolution. Error: ${errMsg}`,
         )
       }
     } else {
-      core.debug(
+      log.debug(
         "GitLab project does not have 'path_with_namespace'; will use fallback repo path resolution in update()",
       )
     }
@@ -204,7 +205,7 @@ export class BranchHelper {
           const commit = await gitlab.Commits.show(projectId, branch.commit.id)
           lastCommitDate = commit.created_at
         } catch (error) {
-          core.debug(`Failed to get commit date for ${branch.name}: ${error}`)
+          log.debug(`Failed to get commit date for ${branch.name}: ${error}`)
         }
 
         return {
@@ -465,7 +466,7 @@ export class BranchHelper {
         const gitlab = this.client as Gitlab
         const projectId = await this.getProjectId!()
         await gitlab.Branches.remove(projectId, name)
-        log.info(`deleted branch ${name} from GitLab`)
+        log.debug(`deleted branch ${name} from GitLab`)
       } catch (error) {
         const errorMessage =
           error instanceof Error ? error.message : String(error)

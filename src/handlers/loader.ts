@@ -1,6 +1,5 @@
 import { createLogger } from '../utils/logger'
 
-const log = createLogger('config')
 import * as fs from 'fs'
 import * as yaml from 'js-yaml'
 import { ConfigSchema, Config } from '../../types'
@@ -11,6 +10,8 @@ import { processConfig } from './reason'
 import { validateConfig } from './validator'
 import { ErrorCodes } from '../utils/errorCodes'
 import { mergeWithDefaults } from '../utils/configMerger'
+
+const log = createLogger('config')
 
 /**
  * Normalize YAML arrays that might be parsed as objects
@@ -110,28 +111,20 @@ export async function loadConfig(): Promise<Config> {
 
       const reasonedConfig = processConfig(parsedConfig)
 
-      try {
-        const mergedConfig = mergeWithDefaults(reasonedConfig, defaultConfig)
-        const config = ConfigSchema.parse(mergedConfig)
-        const validatedConfig = await validateConfig(config)
-        logConfigDetails(validatedConfig)
-        log.info(`loaded config from ${configPath}`)
-        return validatedConfig
-      } catch (error) {
-        if (error instanceof ZodError) {
-          const errorMessages = error.issues
-            .map(err => `${err.path.join('.')}: ${err.message}`)
-            .join('\n')
-          log.setFailed(`config validation failed:\n${errorMessages}`)
-          throw error
-        }
-        throw error
-      }
+      const mergedConfig = mergeWithDefaults(reasonedConfig, defaultConfig)
+      const config = ConfigSchema.parse(mergedConfig)
+      const validatedConfig = await validateConfig(config)
+      logConfigDetails(validatedConfig)
+      log.info(`loaded config from ${configPath}`)
+      return validatedConfig
     } catch (error) {
-      if (error instanceof Error) {
-        log.setFailed(`failed to load config: ${error.message}`)
-      } else {
-        log.setFailed('unexpected error loading config')
+      if (error instanceof ZodError) {
+        const errorMessages = error.issues
+          .map(err => `${err.path.join('.')}: ${err.message}`)
+          .join('\n')
+        throw new Error(`config validation failed:\n${errorMessages}`, {
+          cause: error,
+        })
       }
       throw error
     }

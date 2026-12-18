@@ -1,7 +1,6 @@
 // src/utils/timelineUtils.ts
 import { createLogger } from './logger'
 
-const log = createLogger('timeline')
 import * as exec from '@actions/exec'
 import * as fs from 'fs'
 import * as path from 'path'
@@ -13,6 +12,8 @@ import {
   buildGitAuthArgs,
   execGitSilent,
 } from './gitAuth'
+
+const log = createLogger('timeline')
 
 export interface TimelineDivergence {
   hasCommonHistory: boolean

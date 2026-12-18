@@ -906,7 +906,7 @@ describe('Finding 1: prepareSourceLink, loader throws, and configValidator PR-on
     expect(ghLink).toContain('https://github.com/octocat/proj/issues/17')
   })
 
-  test('loadConfig throws ECFG02 and calls core.setFailed for empty file and non-object YAML config', async () => {
+  test('loadConfig throws ECFG02 without calling core.setFailed for empty file and non-object YAML config', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitsync-loader-'))
     const emptyPath = path.join(tmpDir, 'empty.yml')
     const arrayPath = path.join(tmpDir, 'array.yml')
@@ -925,7 +925,7 @@ describe('Finding 1: prepareSourceLink, loader throws, and configValidator PR-on
         'Empty or invalid configuration',
       )
 
-      expect(setFailedSpy).toHaveBeenCalledTimes(2)
+      expect(setFailedSpy).toHaveBeenCalledTimes(0)
     } finally {
       setFailedSpy.mockRestore()
       if (prevConfigPath === undefined) delete process.env.INPUT_CONFIG_PATH

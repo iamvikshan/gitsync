@@ -1,6 +1,5 @@
 import { createLogger } from '../utils/logger'
 
-const log = createLogger('issues')
 import { IssueSchema } from '@gitbeaker/rest'
 import { Repository, Config, Issue, Comment } from '../../types'
 import { LabelHelper } from '@/src/utils/labelsUtils'
@@ -14,6 +13,8 @@ import {
   GITHUB_FETCH_CONCURRENCY,
   mapWithConcurrency,
 } from '../utils/concurrency'
+
+const log = createLogger('issues')
 
 export class IssueHelper {
   constructor(

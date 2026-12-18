@@ -2,7 +2,6 @@
 
 import { createLogger } from './utils/logger'
 
-const log = createLogger('sync')
 import { getConfig } from './config'
 import { syncBranches, syncBranchesBidirectional } from './sync/branchSync'
 import {
@@ -13,6 +12,8 @@ import { syncReleases } from './sync/releaseSync'
 import { ClientManager } from './structures/clientManager'
 import { syncTags } from './sync/tagSync'
 import { MetadataSync } from './sync/metadataSync'
+
+const log = createLogger('sync')
 
 async function run(): Promise<void> {
   try {
@@ -175,7 +176,11 @@ async function run(): Promise<void> {
       log.debug(`scheduled ${enabledOperations.length} sync operations`)
 
       // Execute operations in phases to respect dependencies
-      const results: unknown[] = []
+      const results: Array<{
+        name: string
+        status: 'success' | 'failed'
+        error?: string
+      }> = []
 
       // PHASE 1: Core operations (branches) - sequential within phase
       const enabledCoreOps = coreOperations.filter(op => op.enabled)
@@ -218,14 +223,14 @@ async function run(): Promise<void> {
               log.debug(`starting ${syncOp.name}`)
               await syncOp.operation()
               log.info(`completed ${syncOp.name}`)
-              return { name: syncOp.name, status: 'success' }
+              return { name: syncOp.name, status: 'success' as const }
             } catch (error) {
               const errorMessage =
                 error instanceof Error ? error.message : String(error)
               log.error(`failed ${syncOp.name}: ${errorMessage}`)
               return {
                 name: syncOp.name,
-                status: 'failed',
+                status: 'failed' as const,
                 error: errorMessage,
               }
             }
@@ -233,7 +238,16 @@ async function run(): Promise<void> {
         )
         results.push(
           ...tagResults.map(r =>
-            r.status === 'fulfilled' ? r.value : r.reason,
+            r.status === 'fulfilled'
+              ? r.value
+              : {
+                  name: 'tag-sync',
+                  status: 'failed' as const,
+                  error:
+                    r.reason instanceof Error
+                      ? r.reason.message
+                      : String(r.reason),
+                },
           ),
         )
       }
@@ -248,14 +262,14 @@ async function run(): Promise<void> {
               log.debug(`starting ${syncOp.name}`)
               await syncOp.operation()
               log.info(`completed ${syncOp.name}`)
-              return { name: syncOp.name, status: 'success' }
+              return { name: syncOp.name, status: 'success' as const }
             } catch (error) {
               const errorMessage =
                 error instanceof Error ? error.message : String(error)
               log.error(`failed ${syncOp.name}: ${errorMessage}`)
               return {
                 name: syncOp.name,
-                status: 'failed',
+                status: 'failed' as const,
                 error: errorMessage,
               }
             }
@@ -263,7 +277,16 @@ async function run(): Promise<void> {
         )
         results.push(
           ...releaseResults.map(r =>
-            r.status === 'fulfilled' ? r.value : r.reason,
+            r.status === 'fulfilled'
+              ? r.value
+              : {
+                  name: 'release-sync',
+                  status: 'failed' as const,
+                  error:
+                    r.reason instanceof Error
+                      ? r.reason.message
+                      : String(r.reason),
+                },
           ),
         )
       }
@@ -271,7 +294,7 @@ async function run(): Promise<void> {
       // PHASE 4: Social operations (entity sync first, then decoupled comment-only passes)
       const enabledSocialOps = socialOperations.filter(op => op.enabled)
       if (enabledSocialOps.length > 0) {
-        core.info(
+        log.info(
           'Phase 4: Social feature synchronization (PRs, Issues & Comments)',
         )
         const socialResults = await executeSocialOperations(

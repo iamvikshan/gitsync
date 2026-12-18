@@ -3,10 +3,11 @@ import { Config, PermissionCheck, Repository } from '../../types'
 import { ErrorCodes } from '@/src/utils/errorCodes'
 import { createLogger } from '../utils/logger'
 
-const log = createLogger('auth')
 import { RepoHelper } from './repoHelper'
 import { GitHub } from '@actions/github/lib/utils'
 import { Gitlab } from '@gitbeaker/core'
+
+const log = createLogger('auth')
 
 type PlatformClient = InstanceType<typeof GitHub> | Gitlab
 type PlatformType = 'github' | 'gitlab'

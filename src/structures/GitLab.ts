@@ -1,4 +1,4 @@
-import * as core from '@actions/core'
+import { createLogger } from '../utils/logger'
 import { Gitlab } from '@gitbeaker/rest'
 import {
   Repository,
@@ -21,6 +21,8 @@ import {
   RepoHelper,
 } from '@/src/helpers'
 import { ErrorCodes } from '@/src/utils/errorCodes'
+
+const log = createLogger('gitlab')
 
 export class GitLabClient implements IClient {
   public config: Config
@@ -56,7 +58,7 @@ export class GitLabClient implements IClient {
     }
 
     const host = this.formatHostUrl(config.gitlab.host || 'gitlab.com')
-    core.debug(`[gitlab] initializing client for host ${host}`)
+    log.debug(`initializing client for host ${host}`)
 
     this.gitlab = new Gitlab({
       token: config.gitlab.token,
@@ -112,7 +114,7 @@ export class GitLabClient implements IClient {
     this.projectCreator = new RepoHelper(this.gitlab, 'gitlab', this.repo)
     this.projectId = config.gitlab.projectId || null
 
-    core.debug('[gitlab] client initialized')
+    log.debug('client initialized')
   }
 
   private formatHostUrl(host: string): string {
@@ -333,7 +335,7 @@ export class GitLabClient implements IClient {
         date: commit.created_at,
       }
     } catch (error) {
-      core.debug(`Failed to get commit details for ${commitSha}: ${error}`)
+      log.debug(`Failed to get commit details for ${commitSha}: ${error}`)
       return null
     }
   }

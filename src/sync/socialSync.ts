@@ -1,11 +1,12 @@
 import { createLogger } from '../utils/logger'
 
-const log = createLogger('sync')
 import { Config } from '../../types'
 import { GitHubClient } from '../structures/GitHub'
 import { GitLabClient } from '../structures/GitLab'
 import { syncIssues, syncIssueCommentsOnly } from './issueSync'
 import { syncPullRequests, syncPRCommentsOnly } from './prSync'
+
+const log = createLogger('sync')
 
 export interface SyncOperation {
   name: string

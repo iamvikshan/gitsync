@@ -1,9 +1,10 @@
 import { Repository } from '../../types'
 import { createLogger } from '../utils/logger'
 
-const log = createLogger('repo')
 import { GitHub } from '@actions/github/lib/utils'
 import { Gitlab } from '@gitbeaker/core'
+
+const log = createLogger('repo')
 
 type PlatformClient = InstanceType<typeof GitHub> | Gitlab
 type PlatformType = 'github' | 'gitlab'

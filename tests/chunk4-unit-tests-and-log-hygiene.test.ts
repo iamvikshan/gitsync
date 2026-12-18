@@ -1,10 +1,12 @@
-import { describe, expect, spyOn, test } from 'bun:test'
+import { describe, expect, mock, spyOn, test } from 'bun:test'
 import * as core from '@actions/core'
 import * as fs from 'fs'
 import * as os from 'os'
 import * as path from 'path'
+import { getConfig } from '../src/config'
 import { loadConfig } from '../src/handlers/loader'
 import { validateConfig } from '../src/handlers/validator/configValidator'
+import { GitLabClient } from '../src/structures/GitLab'
 import { getDefaultConfig } from '../src/utils/defaults'
 import { LabelHelper } from '../src/utils/labelsUtils'
 import { createLogger } from '../src/utils/logger'
@@ -65,20 +67,75 @@ describe('#99 logger and log hygiene guardrails', () => {
     }
   })
 
-  test('src/ contains zero emojis, zero ANSI escape codes, and balanced core groups', () => {
+  test('debugGroup gates group wrappers on core.isDebug() for sync/async returns and errors', async () => {
+    let debugEnabled = false
+    const isDebugSpy = spyOn(core, 'isDebug').mockImplementation(
+      () => debugEnabled,
+    )
+    const startSpy = spyOn(core, 'startGroup').mockImplementation(() => {})
+    const endSpy = spyOn(core, 'endGroup').mockImplementation(() => {})
+
+    try {
+      const log = createLogger('branches')
+
+      // Debug OFF: executes fn without opening or closing a group
+      expect(log.debugGroup('hidden sync', () => 7)).toBe(7)
+      expect(await log.debugGroup('hidden async', async () => 'ok')).toBe('ok')
+      expect(() =>
+        log.debugGroup('hidden throw', () => {
+          throw new Error('sync err')
+        }),
+      ).toThrow('sync err')
+      await expect(
+        log.debugGroup('hidden reject', async () => {
+          throw new Error('async err')
+        }),
+      ).rejects.toThrow('async err')
+      expect(startSpy).not.toHaveBeenCalled()
+      expect(endSpy).not.toHaveBeenCalled()
+
+      // Debug ON: opens and always closes in finally for sync/async returns and errors
+      debugEnabled = true
+      expect(log.debugGroup('shown sync', () => 9)).toBe(9)
+      expect(await log.debugGroup('shown async', async () => 'done')).toBe(
+        'done',
+      )
+      expect(() =>
+        log.debugGroup('shown throw', () => {
+          throw new Error('sync boom')
+        }),
+      ).toThrow('sync boom')
+      await expect(
+        log.debugGroup('shown reject', async () => {
+          throw new Error('async boom')
+        }),
+      ).rejects.toThrow('async boom')
+
+      expect(startSpy).toHaveBeenCalledTimes(4)
+      expect(endSpy).toHaveBeenCalledTimes(4)
+      expect(startSpy).toHaveBeenCalledWith('[branches] shown sync')
+    } finally {
+      isDebugSpy.mockRestore()
+      startSpy.mockRestore()
+      endSpy.mockRestore()
+    }
+  })
+
+  test('src/ contains zero emojis, zero ANSI escape codes, and raw core groups only inside utils/logger.ts', () => {
     const srcRoot = path.resolve(import.meta.dir, '../src')
     const files = collectTsFiles(srcRoot)
     const emojiPattern =
       /\p{Extended_Pictographic}|[\u{1F100}-\u{1F2FF}\u2713\u2714\u2716\uFE0F]/u
-    const ansiPattern = /\\x1b\[[0-9;]*m/
+    const ansiPattern =
+      /(?:\x1b|\x9b|\\x1b\[|\\u001b\[|\\033\[)[0-9;?]*[ -/]*[@-~]?/i
 
     const violations: string[] = []
-    let startGroups = 0
-    let endGroups = 0
+    let loggerStartGroups = 0
+    let loggerEndGroups = 0
 
     for (const file of files) {
       const content = fs.readFileSync(file, 'utf8')
-      const rel = path.relative(srcRoot, file)
+      const rel = path.relative(srcRoot, file).replace(/\\/g, '/')
 
       if (emojiPattern.test(content)) {
         violations.push(`${rel}: contains literal emoji`)
@@ -87,16 +144,64 @@ describe('#99 logger and log hygiene guardrails', () => {
         violations.push(`${rel}: contains raw ANSI escape code`)
       }
 
-      startGroups += (content.match(/\bcore\.startGroup\(/g) ?? []).length
-      endGroups += (content.match(/\bcore\.endGroup\(/g) ?? []).length
+      const starts = (content.match(/\bcore\.startGroup\(/g) ?? []).length
+      const ends = (content.match(/\bcore\.endGroup\(/g) ?? []).length
+
+      if (rel === 'utils/logger.ts') {
+        loggerStartGroups += starts
+        loggerEndGroups += ends
+      } else {
+        if (starts > 0 || ends > 0) {
+          violations.push(
+            `${rel}: uses raw core.startGroup/core.endGroup (${starts}/${ends}) instead of logger.group/debugGroup`,
+          )
+        }
+      }
     }
 
     expect(violations).toEqual([])
-    expect(startGroups).toBe(endGroups)
+    expect(loggerStartGroups).toBeGreaterThan(0)
+    expect(loggerStartGroups).toBe(loggerEndGroups)
   })
 })
 
-describe('#99 core config loader, validator, and label unit tests', () => {
+describe('#99 core config loader, validator, GitLab client, and label unit tests', () => {
+  test('loadConfig and getConfig throw formatted ZodError without calling core.setFailed (single reporting boundary in run)', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitsync-zod-'))
+    const invalidFile = path.join(tmpDir, 'invalid.yml')
+    fs.writeFileSync(
+      invalidFile,
+      [
+        'github:',
+        '  enabled: true',
+        '  sync:',
+        '    issues:',
+        '      comments:',
+        '        attribution:',
+        '          format: invalid-format',
+        'gitlab:',
+        '  enabled: false',
+      ].join('\n'),
+      'utf8',
+    )
+
+    const prevConfigPath = process.env.INPUT_CONFIG_PATH
+    const setFailedSpy = spyOn(core, 'setFailed').mockImplementation(() => {})
+
+    try {
+      process.env.INPUT_CONFIG_PATH = invalidFile
+      await expect(loadConfig()).rejects.toThrow('config validation failed:')
+      await expect(getConfig()).rejects.toThrow('config validation failed:')
+      expect(setFailedSpy).not.toHaveBeenCalled()
+    } finally {
+      setFailedSpy.mockRestore()
+      if (prevConfigPath === undefined) delete process.env.INPUT_CONFIG_PATH
+      else process.env.INPUT_CONFIG_PATH = prevConfigPath
+      process.exitCode = 0
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
   test('loadConfig throws ECFG02 for an empty config file and loads valid YAML', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitsync-cfg-'))
     const emptyFile = path.join(tmpDir, 'empty.yml')
@@ -149,6 +254,78 @@ describe('#99 core config loader, validator, and label unit tests', () => {
       else process.env.GITLAB_TOKEN = prevGlEnv
       process.exitCode = 0
       fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test('GitLabClient logs via scoped logger across getProjectId lookup, resolveProjectInfo fallback, and getCommitDetails error path', async () => {
+    const debugSpy = spyOn(core, 'debug').mockImplementation(() => {})
+    const warnSpy = spyOn(core, 'warning').mockImplementation(() => {})
+
+    try {
+      const cfg = getDefaultConfig()
+      cfg.gitlab.enabled = true
+      cfg.gitlab.token = 'gl-test-token'
+      cfg.gitlab.owner = 'gl-org'
+      cfg.gitlab.repo = 'demo-repo'
+
+      type GitLabTestHandle = {
+        gitlab: {
+          Projects: { show: unknown }
+          Commits: { show: unknown }
+        }
+        getProjectId(): Promise<number>
+        resolveProjectInfo(): Promise<{
+          id: number
+          pathWithNamespace: string
+          webUrl: string
+          description: string | null
+        }>
+      }
+
+      // 1. Successful getProjectId lookup without configured projectId
+      const client = new GitLabClient(cfg, {
+        owner: 'gl-org',
+        repo: 'demo-repo',
+      })
+      const handle = client as unknown as GitLabTestHandle
+      handle.gitlab.Projects.show = mock(async () => ({
+        id: 4242,
+        path_with_namespace: 'gl-org/demo-repo',
+        web_url: 'https://gitlab.com/gl-org/demo-repo',
+      }))
+      expect(await handle.getProjectId()).toBe(4242)
+      expect(debugSpy).toHaveBeenCalledWith(
+        expect.stringContaining('[gitlab] project ID retrieved: 4242'),
+      )
+
+      // 2. resolveProjectInfo fallback path when Projects.show fails with owner/repo configured
+      const fallbackCfg = structuredClone(cfg)
+      fallbackCfg.gitlab.projectId = 4242
+      const fallbackClient = new GitLabClient(fallbackCfg, {
+        owner: 'gl-org',
+        repo: 'demo-repo',
+      })
+      const fallbackHandle = fallbackClient as unknown as GitLabTestHandle
+      fallbackHandle.gitlab.Projects.show = mock(async () => {
+        throw new Error('503 Service Unavailable')
+      })
+      const info = await fallbackHandle.resolveProjectInfo()
+      expect(info.pathWithNamespace).toBe('gl-org/demo-repo')
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('[gitlab]'))
+
+      // 3. getCommitDetails error handler logs via scoped logger and returns null
+      handle.gitlab.Commits.show = mock(async () => {
+        throw new Error('404 Commit Not Found')
+      })
+      expect(await client.getCommitDetails('deadbeef')).toBeNull()
+      expect(debugSpy).toHaveBeenCalledWith(
+        expect.stringContaining(
+          '[gitlab] Failed to get commit details for deadbeef',
+        ),
+      )
+    } finally {
+      debugSpy.mockRestore()
+      warnSpy.mockRestore()
     }
   })
 

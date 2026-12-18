@@ -1,7 +1,6 @@
 import { createLogger } from '../utils/logger'
 import { Repository, Config, PullRequest, Comment } from '../../types'
 
-const log = createLogger('prs')
 import { LabelHelper } from '@/src/utils/labelsUtils'
 import { GitHub } from '@actions/github/lib/utils'
 import { Gitlab } from '@gitbeaker/core'
@@ -13,6 +12,8 @@ import {
   GITHUB_FETCH_CONCURRENCY,
   mapWithConcurrency,
 } from '../utils/concurrency'
+
+const log = createLogger('prs')
 
 export class PullRequestHelper {
   constructor(
