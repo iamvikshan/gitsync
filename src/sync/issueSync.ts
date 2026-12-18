@@ -5,11 +5,15 @@ import { GitLabClient } from '../structures/GitLab'
 import { CommentFormatter, getCommentSyncOptions } from '../utils/commentUtils'
 import { LabelHelper } from '../utils/labelsUtils'
 import {
+  closeUnclosedCodeFence,
   formatSyncMeta,
+  normalizeSyncedBody,
   parseSyncMeta,
   stripSyncFooter,
   SyncPlatform,
+  wrapSyncFooter,
 } from '../utils/syncMetadata'
+import { migrateLegacyComments, migrateLegacyIssues } from '../migrate/v1ToV2'
 
 function findMatchingTargetIssue(
   sourceIssue: Issue,
@@ -33,27 +37,21 @@ function findMatchingTargetIssue(
 
   // Reverse metadata match: only allowed when bidirectional issue sync is enabled,
   // and never selects a target that already carries a gitsync:meta marker.
+  // Platform + ID + unmarked target uniquely identifies the origin issue even after a rename.
   const sourceMeta = parseSyncMeta(sourceIssue.body)
   if (
     allowReverseMeta &&
     sourceMeta?.type === 'issue' &&
     (!targetPlatform || sourceMeta.platform === targetPlatform)
   ) {
-    const bySourceMeta = targetIssues.find(
+    return targetIssues.find(
       targetIssue =>
         targetIssue.number === sourceMeta.id &&
-        !parseSyncMeta(targetIssue.body) &&
-        targetIssue.title === sourceIssue.title,
+        !parseSyncMeta(targetIssue.body),
     )
-    if (bySourceMeta) return bySourceMeta
   }
 
-  // Legacy title fallback: never select a target that already carries any gitsync:meta marker
-  return targetIssues.find(
-    targetIssue =>
-      targetIssue.title === sourceIssue.title &&
-      !parseSyncMeta(targetIssue.body),
-  )
+  return undefined
 }
 
 export function compareIssues(
@@ -83,8 +81,8 @@ export function compareIssues(
       continue
     }
 
-    const cleanSourceBody = stripSyncFooter(sourceIssue.body)
-    const cleanTargetBody = stripSyncFooter(targetIssue.body)
+    const cleanSourceBody = normalizeSyncedBody(sourceIssue.body)
+    const cleanTargetBody = normalizeSyncedBody(targetIssue.body)
 
     const needsUpdate =
       sourceIssue.title !== targetIssue.title ||
@@ -116,21 +114,21 @@ export async function prepareSourceLink(
       ? `\n${formatSyncMeta({ platform: platformKey, type: 'issue', id: sourceIssue.number })}`
       : ''
 
-  return `---
+  return wrapSyncFooter(`---
 
 **Synced from ${platformLabel}**
 - **Original Issue**: [${sourceIssue.title}](${repoInfo.url}/${issuePath}/${sourceIssue.number})
 - **Repository**: [${repoInfo.owner}/${repoInfo.repo}](${repoInfo.url})
 - **Platform**: ${platformLabel}
 
-> **Note**: For the complete discussion history and comments, please refer to the original issue above.${metaMarker}`
+> **Note**: For the complete discussion history and comments, please refer to the original issue above.${metaMarker}`)
 }
 
 function buildSyncedIssueBody(
   rawSourceBody: string,
   sourceLink: string,
 ): string {
-  const cleanBody = stripSyncFooter(rawSourceBody)
+  const cleanBody = closeUnclosedCodeFence(stripSyncFooter(rawSourceBody))
   return cleanBody ? `${cleanBody}\n\n${sourceLink}` : sourceLink
 }
 
@@ -150,6 +148,20 @@ export async function syncIssues(
       source.config.github.sync?.issues.enabled &&
       source.config.gitlab.sync?.issues.enabled,
     )
+
+    await migrateLegacyIssues({
+      source,
+      target,
+      sourceIssues,
+      targetIssues,
+      sourcePlatform,
+      targetPlatform,
+      allowReverseMeta,
+      formatV2Body: async (originClient, cleanBody, originIssue) => {
+        const sourceLink = await prepareSourceLink(originClient, originIssue)
+        return buildSyncedIssueBody(cleanBody, sourceLink)
+      },
+    })
 
     const issueComparisons = compareIssues(
       sourceIssues,
@@ -340,6 +352,8 @@ export async function syncIssueComments(
 
   const sourcePlatform: SyncPlatform =
     source instanceof GitHubClient ? 'github' : 'gitlab'
+  const targetPlatform: SyncPlatform =
+    sourcePlatform === 'github' ? 'gitlab' : 'github'
   const commentSyncOptions = getCommentSyncOptions(
     source.config,
     'issues',
@@ -350,23 +364,35 @@ export async function syncIssueComments(
     return
   }
 
-  // Filter out comments that were already synced from another platform (prevents echo loops)
-  const nativeComments = sourceIssue.comments.filter(
-    comment => !CommentFormatter.isCommentSynced(comment.body),
-  )
-
-  if (nativeComments.length === 0) {
-    return
-  }
-
-  core.info(
-    `Syncing ${nativeComments.length} comments for issue "${sourceIssue.title}" -> target #${targetIssueNumber}`,
-  )
-
   try {
     const existingComments = options?.isNewTarget
       ? []
       : await getExistingTargetComments(target, targetIssueNumber)
+
+    await migrateLegacyComments({
+      source,
+      target,
+      entityType: 'issue',
+      sourceEntityNumber: sourceIssue.number,
+      targetEntityNumber: targetIssueNumber,
+      sourceComments: sourceIssue.comments,
+      targetComments: existingComments,
+      sourcePlatform,
+      targetPlatform,
+    })
+
+    // Filter out comments that were already synced from another platform (prevents echo loops)
+    const nativeComments = sourceIssue.comments.filter(
+      comment => !CommentFormatter.isCommentSynced(comment.body),
+    )
+
+    if (nativeComments.length === 0) {
+      return
+    }
+
+    core.info(
+      `Syncing ${nativeComments.length} comments for issue "${sourceIssue.title}" -> target #${targetIssueNumber}`,
+    )
 
     for (const sourceComment of nativeComments) {
       const formattedComment = CommentFormatter.formatSyncedComment(
@@ -376,7 +402,7 @@ export async function syncIssueComments(
         commentSyncOptions,
       )
 
-      const existingComment = findExistingComment(
+      const existingComment = CommentFormatter.findExistingSyncedComment(
         sourceComment,
         existingComments,
         sourcePlatform,
@@ -427,32 +453,6 @@ async function getExistingTargetComments(
       includeSourceUrl: false,
     })
   }
-}
-
-function findExistingComment(
-  sourceComment: Comment,
-  existingComments: Comment[],
-  sourcePlatform: SyncPlatform,
-): Comment | undefined {
-  if (sourceComment.id === undefined) {
-    return undefined
-  }
-
-  return existingComments.find(comment => {
-    if (!CommentFormatter.isCommentSynced(comment.body)) {
-      return false
-    }
-
-    const meta = parseSyncMeta(comment.body)
-    if (meta?.type === 'comment') {
-      return meta.platform === sourcePlatform && meta.id === sourceComment.id
-    }
-
-    const originalCommentId = CommentFormatter.extractOriginalCommentId(
-      comment.body,
-    )
-    return originalCommentId === sourceComment.id
-  })
 }
 
 async function createTargetComment(

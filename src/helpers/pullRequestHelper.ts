@@ -263,26 +263,6 @@ export class PullRequestHelper {
         })
       }
 
-      if (pr.comments && pr.comments.length > 0) {
-        for (const comment of pr.comments) {
-          try {
-            await octokit.rest.issues.createComment({
-              ...this.repo,
-              issue_number: newPR.number,
-              body: comment.body,
-            })
-          } catch (commentError) {
-            core.warning(
-              `Failed to create comment on new PR #${newPR.number}: ${
-                commentError instanceof Error
-                  ? commentError.message
-                  : String(commentError)
-              }`,
-            )
-          }
-        }
-      }
-
       return newPR.number
     } catch (error) {
       throw new Error(
@@ -319,26 +299,6 @@ export class PullRequestHelper {
         await gitlab.MergeRequests.edit(projectId, mr.iid, {
           stateEvent: 'close',
         })
-      }
-
-      if (pr.comments && pr.comments.length > 0) {
-        for (const comment of pr.comments) {
-          try {
-            await gitlab.MergeRequestNotes.create(
-              projectId,
-              mr.iid,
-              comment.body,
-            )
-          } catch (commentError) {
-            core.warning(
-              `Failed to create comment on new MR #${mr.iid}: ${
-                commentError instanceof Error
-                  ? commentError.message
-                  : String(commentError)
-              }`,
-            )
-          }
-        }
       }
 
       return mr.iid

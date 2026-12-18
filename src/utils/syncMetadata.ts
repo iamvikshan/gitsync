@@ -10,25 +10,35 @@ export interface SyncMeta {
 const MASK_CHAR = '\u0000'
 
 const SYNC_META_LINE_GLOBAL_REGEX =
-  /^[ \t]*<!--\s*gitsync:meta\s+platform=(github|gitlab)\s+type=(issue|pr|comment)\s+id=(\d+)\s*-->[ \t]*$/gm
+  /^[ \t]*<!--[ \t]*gitsync:meta[ \t]+platform=(github|gitlab)[ \t]+type=(issue|pr|comment)[ \t]+id=(\d+)[ \t]*-->[ \t]*\r?$/gm
+
+const FOOTER_OPEN_LINE_GLOBAL_REGEX =
+  /^[ \t]*<!--[ \t]*gitsync:footer[ \t]*-->[ \t]*\r?$/gm
+
+const FOOTER_CLOSE_END_REGEX =
+  /^[ \t]*<!--[ \t]*\/gitsync:footer[ \t]*-->[ \t]*\r?(?:(?:\r?\n|\r)[ \t]*)*$/m
+
+interface OpenFence {
+  char: '`' | '~'
+  length: number
+  quoteDepth: number
+  isTopLevel: boolean
+}
+
+interface MarkdownScanResult {
+  masked: string
+  unclosedTopFence: OpenFence | null
+}
 
 /**
- * Matches bounded gitsync footer blocks (both current plain-text footers and
- * legacy emoji footers) starting at the `---` divider line, without consuming
- * arbitrary leading newlines or user-authored content appended below a footer.
- * Always used with `.matchAll()` / `.replace()`, never `.test()`.
+ * Single-pass block code scanner + inline backtick span masker.
+ * Preserves exact UTF-16 length and line breaks while also reporting whether
+ * the text ends inside an unclosed top-level fenced code block.
  */
-const SYNC_FOOTER_REGEX =
-  /^[ \t]*---[ \t]*(?:\r?\n)+\*\*(?:[^\r\n]*\s)?Synced from (?:GitHub|GitLab)\*\*(?=(?:\r?\n)+(?:-\s+\*\*(?:Original Issue|Repository|Platform)\*\*:|>\s*(?:\u{1F4AC}\s*)?\*\*Note\*\*:|<!--\s*gitsync:meta\s+))(?:(?:\r?\n)+-\s+\*\*(?:Original Issue|Repository|Platform)\*\*:[^\r\n]*){0,3}(?:(?:\r?\n)+>\s*(?:\u{1F4AC}\s*)?\*\*Note\*\*:[^\r\n]*)?(?:(?:\r?\n)+[ \t]*<!--\s*gitsync:meta\s+platform=(?:github|gitlab)\s+type=(?:issue|pr|comment)\s+id=\d+\s*-->[ \t]*)?/gimu
-
-/**
- * Masks Markdown code regions (fenced code blocks including blockquote-prefixed
- * fences, CommonMark indented code blocks, and multi-line inline backtick code
- * spans) with a non-whitespace placeholder (`\u0000`) while preserving exact
- * UTF-16 length and line breaks.
- */
-export function maskMarkdownCode(text: string): string {
-  if (!text) return ''
+function scanMarkdownCode(text: string): MarkdownScanResult {
+  if (!text) {
+    return { masked: '', unclosedTopFence: null }
+  }
 
   const chars = text.split('')
   const maskRange = (start: number, end: number) => {
@@ -39,22 +49,31 @@ export function maskMarkdownCode(text: string): string {
     }
   }
 
-  // Pass 1: Block-level code (fenced blocks with optional blockquote prefixes,
-  // and CommonMark indented code blocks outside list continuations).
-  let inFence: { char: '`' | '~'; length: number; quoteDepth: number } | null =
-    null
+  // Pass 1: Fenced code blocks (with optional blockquote prefixes) and
+  // CommonMark indented code blocks outside list continuations.
+  let inFence: OpenFence | null = null
   let prevLineKind: 'blank' | 'indented-code' | 'list' | 'other' = 'blank'
 
   let pos = 0
   while (pos < text.length) {
-    let lineEnd = text.indexOf('\n', pos)
-    if (lineEnd === -1) {
-      lineEnd = text.length
+    let contentEnd = pos
+    while (
+      contentEnd < text.length &&
+      text[contentEnd] !== '\n' &&
+      text[contentEnd] !== '\r'
+    ) {
+      contentEnd++
     }
-    const contentEnd =
-      lineEnd > pos && text[lineEnd - 1] === '\r' ? lineEnd - 1 : lineEnd
-    const line = text.slice(pos, contentEnd)
+    let nextPos = contentEnd
+    if (nextPos < text.length) {
+      if (text[nextPos] === '\r' && text[nextPos + 1] === '\n') {
+        nextPos += 2
+      } else {
+        nextPos += 1
+      }
+    }
 
+    const line = text.slice(pos, contentEnd)
     const quoteMatch = line.match(/^(?:[ \t]*>[ \t]?)+/)
     const quoteDepth = quoteMatch ? (quoteMatch[0].match(/>/g)?.length ?? 0) : 0
     const inner = quoteMatch ? line.slice(quoteMatch[0].length) : line
@@ -62,7 +81,6 @@ export function maskMarkdownCode(text: string): string {
     let handled = false
     if (inFence) {
       if (quoteDepth < inFence.quoteDepth) {
-        // Blockquote ended, closing the nested fence before processing this line
         inFence = null
       } else {
         const closeMatch = inner.match(/^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/)
@@ -90,6 +108,7 @@ export function maskMarkdownCode(text: string): string {
           char: openMatch![1]![0] as '`' | '~',
           length: openMatch![1]!.length,
           quoteDepth,
+          isTopLevel: quoteDepth === 0 && prevLineKind !== 'list',
         }
         maskRange(pos, contentEnd)
         prevLineKind = 'other'
@@ -110,10 +129,11 @@ export function maskMarkdownCode(text: string): string {
       }
     }
 
-    pos = lineEnd < text.length ? lineEnd + 1 : text.length
+    pos = nextPos
   }
 
-  // Pass 2: Inline backtick code spans (exact delimiter length, may span lines).
+  // Pass 2: Inline backtick code spans (exact delimiter length; CommonMark
+  // code spans may span line breaks within a paragraph but never cross a blank line).
   let i = 0
   while (i < chars.length) {
     if (chars[i] !== '`') {
@@ -129,6 +149,25 @@ export function maskMarkdownCode(text: string): string {
     let j = i + runLen
     let closeStart = -1
     while (j < chars.length) {
+      if (chars[j] === '\n' || chars[j] === '\r') {
+        let nextLine = j + (chars[j] === '\r' && chars[j + 1] === '\n' ? 2 : 1)
+        while (
+          nextLine < chars.length &&
+          (chars[nextLine] === ' ' || chars[nextLine] === '\t')
+        ) {
+          nextLine++
+        }
+        if (
+          nextLine >= chars.length ||
+          chars[nextLine] === '\n' ||
+          chars[nextLine] === '\r'
+        ) {
+          break
+        }
+        j = nextLine
+        continue
+      }
+
       if (chars[j] === '`') {
         let closeLen = 0
         while (j + closeLen < chars.length && chars[j + closeLen] === '`') {
@@ -152,16 +191,43 @@ export function maskMarkdownCode(text: string): string {
     }
   }
 
-  return chars.join('')
+  return {
+    masked: chars.join(''),
+    unclosedTopFence: inFence?.isTopLevel ? inFence : null,
+  }
+}
+
+export function maskMarkdownCode(text: string): string {
+  return scanMarkdownCode(text).masked
+}
+
+/**
+ * Closes an unclosed top-level fenced code block so appended sync markers or
+ * footers stay outside code. No-op when fences are already balanced.
+ */
+export function closeUnclosedCodeFence(text: string): string {
+  if (!text) return ''
+  const { unclosedTopFence } = scanMarkdownCode(text)
+  if (!unclosedTopFence) {
+    return text
+  }
+  const closer = unclosedTopFence.char.repeat(unclosedTopFence.length)
+  const separator = text.endsWith('\n') || text.endsWith('\r') ? '' : '\n'
+  return `${text}${separator}${closer}`
 }
 
 export function formatSyncMeta(meta: SyncMeta): string {
   return `<!-- gitsync:meta platform=${meta.platform} type=${meta.type} id=${meta.id} -->`
 }
 
+export function wrapSyncFooter(footerContent: string): string {
+  return `<!-- gitsync:footer -->\n${footerContent}\n<!-- /gitsync:footer -->`
+}
+
 export function parseSyncMeta(text: string): SyncMeta | null {
   if (!text) return null
-  const masked = maskMarkdownCode(text)
+  const normalized = text.replace(/\r\n?/g, '\n')
+  const masked = maskMarkdownCode(normalized)
 
   let lastMeta: SyncMeta | null = null
   for (const match of masked.matchAll(SYNC_META_LINE_GLOBAL_REGEX)) {
@@ -188,7 +254,7 @@ function stripLeadingNewlines(text: string, maxCount: number): string {
   for (let i = 0; i < maxCount; i++) {
     if (result.startsWith('\r\n')) {
       result = result.slice(2)
-    } else if (result.startsWith('\n')) {
+    } else if (result.startsWith('\n') || result.startsWith('\r')) {
       result = result.slice(1)
     } else {
       break
@@ -202,7 +268,7 @@ function stripTrailingNewlines(text: string, maxCount: number): string {
   for (let i = 0; i < maxCount; i++) {
     if (result.endsWith('\r\n')) {
       result = result.slice(0, -2)
-    } else if (result.endsWith('\n')) {
+    } else if (result.endsWith('\n') || result.endsWith('\r')) {
       result = result.slice(0, -1)
     } else {
       break
@@ -211,17 +277,44 @@ function stripTrailingNewlines(text: string, maxCount: number): string {
   return result
 }
 
+function findTrailingFooterRange(masked: string): [number, number] | null {
+  const closeMatch = FOOTER_CLOSE_END_REGEX.exec(masked)
+  if (!closeMatch || closeMatch.index === undefined) {
+    return null
+  }
+  const closeEnd = closeMatch.index + closeMatch[0].length
+
+  let lastOpenIndex = -1
+  for (const openMatch of masked.matchAll(FOOTER_OPEN_LINE_GLOBAL_REGEX)) {
+    if (openMatch.index !== undefined && openMatch.index < closeMatch.index) {
+      lastOpenIndex = openMatch.index
+    }
+  }
+  if (lastOpenIndex === -1) {
+    return null
+  }
+
+  const candidate = masked.slice(lastOpenIndex, closeEnd)
+  if (!SYNC_META_LINE_GLOBAL_REGEX.test(candidate)) {
+    SYNC_META_LINE_GLOBAL_REGEX.lastIndex = 0
+    return null
+  }
+  SYNC_META_LINE_GLOBAL_REGEX.lastIndex = 0
+
+  return [lastOpenIndex, closeEnd]
+}
+
 export function stripSyncFooter(body: string): string {
   if (!body) return ''
 
   const masked = maskMarkdownCode(body)
   const rawRanges: Array<[number, number]> = []
 
-  for (const match of masked.matchAll(SYNC_FOOTER_REGEX)) {
-    if (match.index !== undefined) {
-      rawRanges.push([match.index, match.index + match[0].length])
-    }
+  const footerRange = findTrailingFooterRange(masked)
+  if (footerRange) {
+    rawRanges.push(footerRange)
   }
+
   for (const match of masked.matchAll(SYNC_META_LINE_GLOBAL_REGEX)) {
     if (match.index !== undefined) {
       rawRanges.push([match.index, match.index + match[0].length])
@@ -252,13 +345,10 @@ export function stripSyncFooter(body: string): string {
     if (before.length === 0 && after.length === 0) {
       result = ''
     } else if (after.length === 0) {
-      // Footer/marker at the end: strip at most the 2 separator newlines appended by gitsync
       result = stripTrailingNewlines(before, 2)
     } else if (before.length === 0) {
-      // Footer/marker at the start: strip at most 2 separator newlines after it (preserve indentation)
       result = stripLeadingNewlines(after, 2)
     } else {
-      // Footer/marker in the middle: collapse only its own separator newlines into a clean paragraph break
       const cleanBefore = stripTrailingNewlines(before, 2)
       const cleanAfter = stripLeadingNewlines(after, 2)
       result =
@@ -269,4 +359,12 @@ export function stripSyncFooter(body: string): string {
   }
 
   return result
+}
+
+/**
+ * Canonical body used for change detection so closing an unclosed fence or
+ * platform CRLF/LF differences never trigger spurious update loops.
+ */
+export function normalizeSyncedBody(body: string): string {
+  return closeUnclosedCodeFence(stripSyncFooter(body)).replace(/\r\n?/g, '\n')
 }

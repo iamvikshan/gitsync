@@ -5,11 +5,17 @@ import { Comment, PullRequest } from '../../types'
 import { getCommentSyncOptions, CommentFormatter } from '../utils/commentUtils'
 import { LabelHelper } from '../utils/labelsUtils'
 import {
+  closeUnclosedCodeFence,
   formatSyncMeta,
+  normalizeSyncedBody,
   parseSyncMeta,
   stripSyncFooter,
   SyncPlatform,
 } from '../utils/syncMetadata'
+import {
+  migrateLegacyComments,
+  migrateLegacyPullRequests,
+} from '../migrate/v1ToV2'
 
 function findMatchingTargetPR(
   sourcePR: PullRequest,
@@ -30,32 +36,33 @@ function findMatchingTargetPR(
     if (byMeta) return byMeta
   }
 
+  // Reverse metadata match: only allowed when bidirectional PR sync is enabled,
+  // and never selects a target that already carries a gitsync:meta marker.
   const sourceMeta = parseSyncMeta(sourcePR.description)
   if (
     allowReverseMeta &&
     sourceMeta?.type === 'pr' &&
     sourceMeta.platform === targetPlatform
   ) {
-    const bySourceMeta = targetPRs.find(
+    return targetPRs.find(
       pr =>
         pr.number === sourceMeta.id &&
         !parseSyncMeta(pr.description) &&
         pr.sourceBranch === sourcePR.sourceBranch &&
         pr.targetBranch === sourcePR.targetBranch,
     )
-    if (bySourceMeta) return bySourceMeta
   }
 
-  return targetPRs.find(
-    pr => pr.title === sourcePR.title && !parseSyncMeta(pr.description),
-  )
+  return undefined
 }
 
 function buildSyncedPRDescription(
   sourcePR: PullRequest,
   sourcePlatform: SyncPlatform,
 ): string {
-  const cleanDescription = stripSyncFooter(sourcePR.description)
+  const cleanDescription = closeUnclosedCodeFence(
+    stripSyncFooter(sourcePR.description),
+  )
   if (sourcePR.number === undefined) {
     return cleanDescription
   }
@@ -64,11 +71,7 @@ function buildSyncedPRDescription(
     type: 'pr',
     id: sourcePR.number,
   })
-  return cleanDescription
-    ? `${cleanDescription}
-
-${marker}`
-    : marker
+  return cleanDescription ? `${cleanDescription}\n\n${marker}` : marker
 }
 
 function logSyncPlan(
@@ -143,6 +146,13 @@ export async function syncPullRequests(
     const allowReverseMeta = Boolean(
       source.config.github.sync?.pullRequests.enabled &&
       source.config.gitlab.sync?.pullRequests.enabled,
+    )
+
+    await migrateLegacyPullRequests(
+      target,
+      sourcePRs,
+      targetPRs,
+      sourcePlatform,
     )
 
     logSyncPlan(
@@ -291,8 +301,8 @@ function needsUpdate(sourcePR: PullRequest, targetPR: PullRequest): boolean {
   }
   const titleChanged = sourcePR.title !== targetPR.title
   const descriptionChanged =
-    stripSyncFooter(sourcePR.description) !==
-    stripSyncFooter(targetPR.description)
+    normalizeSyncedBody(sourcePR.description) !==
+    normalizeSyncedBody(targetPR.description)
   const labelsChanged = !LabelHelper.areLabelsEqual(
     sourcePR.labels,
     targetPR.labels,
@@ -330,8 +340,8 @@ function getUpdateReason(sourcePR: PullRequest, targetPR: PullRequest): string {
     reasons.push('title changed')
   }
   if (
-    stripSyncFooter(sourcePR.description) !==
-    stripSyncFooter(targetPR.description)
+    normalizeSyncedBody(sourcePR.description) !==
+    normalizeSyncedBody(targetPR.description)
   ) {
     reasons.push('description changed')
   }
@@ -366,6 +376,8 @@ export async function syncPRComments(
 
   const sourcePlatform: SyncPlatform =
     source instanceof GitHubClient ? 'github' : 'gitlab'
+  const targetPlatform: SyncPlatform =
+    sourcePlatform === 'github' ? 'gitlab' : 'github'
   const commentSyncOptions = getCommentSyncOptions(
     source.config,
     'pullRequests',
@@ -376,22 +388,34 @@ export async function syncPRComments(
     return
   }
 
-  const nativeComments = sourcePR.comments.filter(
-    comment => !CommentFormatter.isCommentSynced(comment.body),
-  )
-
-  if (nativeComments.length === 0) {
-    return
-  }
-
-  core.info(
-    `Syncing ${nativeComments.length} comments for PR "${sourcePR.title}" -> target #${targetPRNumber}`,
-  )
-
   try {
     const existingComments = options?.isNewTarget
       ? []
       : await getExistingTargetPRComments(target, targetPRNumber)
+
+    await migrateLegacyComments({
+      source,
+      target,
+      entityType: 'pr',
+      sourceEntityNumber: sourcePR.number,
+      targetEntityNumber: targetPRNumber,
+      sourceComments: sourcePR.comments,
+      targetComments: existingComments,
+      sourcePlatform,
+      targetPlatform,
+    })
+
+    const nativeComments = sourcePR.comments.filter(
+      comment => !CommentFormatter.isCommentSynced(comment.body),
+    )
+
+    if (nativeComments.length === 0) {
+      return
+    }
+
+    core.info(
+      `Syncing ${nativeComments.length} comments for PR "${sourcePR.title}" -> target #${targetPRNumber}`,
+    )
 
     for (const sourceComment of nativeComments) {
       const formattedComment = CommentFormatter.formatSyncedComment(
@@ -401,7 +425,7 @@ export async function syncPRComments(
         commentSyncOptions,
       )
 
-      const existingComment = findExistingPRComment(
+      const existingComment = CommentFormatter.findExistingSyncedComment(
         sourceComment,
         existingComments,
         sourcePlatform,
@@ -452,32 +476,6 @@ async function getExistingTargetPRComments(
       includeSourceUrl: false,
     })
   }
-}
-
-function findExistingPRComment(
-  sourceComment: Comment,
-  existingComments: Comment[],
-  sourcePlatform: SyncPlatform,
-): Comment | undefined {
-  if (sourceComment.id === undefined) {
-    return undefined
-  }
-
-  return existingComments.find(comment => {
-    if (!CommentFormatter.isCommentSynced(comment.body)) {
-      return false
-    }
-
-    const meta = parseSyncMeta(comment.body)
-    if (meta?.type === 'comment') {
-      return meta.platform === sourcePlatform && meta.id === sourceComment.id
-    }
-
-    const originalCommentId = CommentFormatter.extractOriginalCommentId(
-      comment.body,
-    )
-    return originalCommentId === sourceComment.id
-  })
 }
 
 async function createTargetPRComment(

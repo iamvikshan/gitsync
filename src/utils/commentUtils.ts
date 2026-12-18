@@ -3,8 +3,8 @@ import { Comment, Config } from '../../types'
 import { GitHubClient } from '../structures/GitHub'
 import { GitLabClient } from '../structures/GitLab'
 import {
+  closeUnclosedCodeFence,
   formatSyncMeta,
-  maskMarkdownCode,
   parseSyncMeta,
   SyncPlatform,
 } from './syncMetadata'
@@ -64,7 +64,7 @@ export class CommentFormatter {
         type: 'comment',
         id: comment.id,
       })
-      return `${formattedComment}\n${marker}`
+      return `${closeUnclosedCodeFence(formattedComment)}\n${marker}`
     }
 
     return formattedComment
@@ -137,12 +137,12 @@ export class CommentFormatter {
       body = this.preserveMarkdownFormatting(body)
     }
 
-    let suffix = ''
+    const safeBody = closeUnclosedCodeFence(body)
     if (options.attribution.includeAuthor) {
-      suffix = ` — @${comment.author || 'unknown'}`
+      return `${safeBody}\n\n— @${comment.author || 'unknown'}`
     }
 
-    return `${body}${suffix}`
+    return safeBody
   }
 
   /**
@@ -182,49 +182,29 @@ export class CommentFormatter {
    * Check if a comment was created by gitsync (prevents echo loops and duplicates)
    */
   static isCommentSynced(commentBody: string): boolean {
-    if (!commentBody) return false
-
-    const meta = parseSyncMeta(commentBody)
-    if (meta?.type === 'comment') {
-      return true
-    }
-
-    const masked = maskMarkdownCode(commentBody)
-
-    // Anchored legacy markers for comments created by earlier gitsync versions
-    return (
-      /^\*\*(?:\u{1F4AC} )?Comment by @[^*\n]+ on (?:GitHub|GitLab)\*\*/u.test(
-        masked,
-      ) ||
-      /^[ \t]*\*Synced from (?:GitHub|GitLab) on \d{4}-\d{2}-\d{2}\*[ \t]*$/m.test(
-        masked,
-      ) ||
-      /^\*\*@[^*\n]+\*\* \((?:GitHub|GitLab)\): /.test(masked)
-    )
+    return parseSyncMeta(commentBody)?.type === 'comment'
   }
 
   /**
-   * Extract original comment ID from synced comment
+   * Match an existing synced target comment strictly by platform + source comment ID
    */
-  static extractOriginalCommentId(commentBody: string): number | null {
-    if (!commentBody) return null
-
-    const meta = parseSyncMeta(commentBody)
-    if (meta?.type === 'comment') {
-      return meta.id
+  static findExistingSyncedComment(
+    sourceComment: Comment,
+    existingComments: Comment[],
+    sourcePlatform: SyncPlatform,
+  ): Comment | undefined {
+    if (sourceComment.id === undefined) {
+      return undefined
     }
 
-    if (!this.isCommentSynced(commentBody)) {
-      return null
-    }
-
-    // Legacy fallback when synced comments only carried a source URL
-    const masked = maskMarkdownCode(commentBody)
-    const match = masked.match(/issuecomment-(\d+)|note_(\d+)/)
-    if (match) {
-      return Number.parseInt(match[1] || match[2]!, 10)
-    }
-    return null
+    return existingComments.find(comment => {
+      const meta = parseSyncMeta(comment.body)
+      return (
+        meta?.type === 'comment' &&
+        meta.platform === sourcePlatform &&
+        meta.id === sourceComment.id
+      )
+    })
   }
 
   /**
@@ -235,7 +215,10 @@ export class CommentFormatter {
     formattedSourceBody: string,
     targetComment: Comment,
   ): boolean {
-    return formattedSourceBody.trim() !== (targetComment.body || '').trim()
+    return (
+      formattedSourceBody.replace(/\r\n?/g, '\n').trim() !==
+      (targetComment.body || '').replace(/\r\n?/g, '\n').trim()
+    )
   }
 }
 

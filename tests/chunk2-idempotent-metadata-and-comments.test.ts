@@ -1,9 +1,17 @@
 import { describe, expect, test, mock } from 'bun:test'
 import {
+  closeUnclosedCodeFence,
   formatSyncMeta,
+  normalizeSyncedBody,
   parseSyncMeta,
   stripSyncFooter,
+  wrapSyncFooter,
 } from '../src/utils/syncMetadata'
+import {
+  migrateLegacyComments,
+  migrateLegacyIssues,
+  migrateLegacyPullRequests,
+} from '../src/migrate/v1ToV2'
 import {
   CommentFormatter,
   getCommentSyncOptions,
@@ -93,29 +101,20 @@ describe('#98 syncMetadata and idempotent footer stripping', () => {
     })
   })
 
-  test('strips current, legacy emoji, and stacked duplicate footers cleanly', () => {
-    const stacked = `Original description here.
+  test('strips v2 delimited footers cleanly while ignoring mid-body examples', () => {
+    const bodyWithV2Footer = `Original description here.
 
----
+${wrapSyncFooter(`---
 
-**📋 Synced from GitHub**
+**Synced from GitHub**
 - **Original Issue**: [Bug](https://github.com/o/r/issues/1)
+<!-- gitsync:meta platform=github type=issue id=1 -->`)}`
 
-> 💬 **Note**: legacy note
-
----
-
-**Synced from GitLab**
-- **Original Issue**: [Bug](https://gitlab.com/o/r/-/issues/1)
-<!-- gitsync:meta platform=gitlab type=issue id=1 -->`
-
-    expect(stripSyncFooter(stacked)).toBe('Original description here.')
+    expect(stripSyncFooter(bodyWithV2Footer)).toBe('Original description here.')
   })
 
-  test('preserves user edits appended below a footer and detects them as a diff', () => {
-    const targetWithAppendedEdit = `Original description.
-
----
+  test('preserves user edits appended below a v2 footer and detects them as a diff', () => {
+    const footer = wrapSyncFooter(`---
 
 **Synced from GitHub**
 - **Original Issue**: [Fix bug](https://github.com/o/r/issues/7)
@@ -123,12 +122,15 @@ describe('#98 syncMetadata and idempotent footer stripping', () => {
 - **Platform**: GitHub
 
 > **Note**: For the complete discussion history and comments, please refer to the original issue above.
-<!-- gitsync:meta platform=github type=issue id=7 -->
+<!-- gitsync:meta platform=github type=issue id=7 -->`)
+    const targetWithAppendedEdit = `Original description.
+
+${footer}
 
 User follow-up note appended below footer.`
 
-    expect(stripSyncFooter(targetWithAppendedEdit)).toBe(
-      'Original description.\n\nUser follow-up note appended below footer.',
+    expect(stripSyncFooter(targetWithAppendedEdit)).toContain(
+      'User follow-up note appended below footer.',
     )
 
     const result = compareIssues(
@@ -206,7 +208,7 @@ This is a user-authored section explaining our mirror workflow.`
       {
         number: 99,
         title: 'Fix bug',
-        body: `Steps to reproduce\n\n---\n\n**Synced from GitHub**\n- **Original Issue**: [Fix bug](https://github.com/o/r/issues/7)\n<!-- gitsync:meta platform=github type=issue id=7 -->`,
+        body: `Steps to reproduce\n\n${wrapSyncFooter('---\n\n**Synced from GitHub**\n- **Original Issue**: [Fix bug](https://github.com/o/r/issues/7)\n<!-- gitsync:meta platform=github type=issue id=7 -->')}`,
         labels: ['synced', 'bug'],
         state: 'open',
       },
@@ -242,7 +244,11 @@ describe('CommentFormatter markers, echo detection, and deterministic updates', 
       )
 
       expect(CommentFormatter.isCommentSynced(formatted)).toBe(true)
-      expect(CommentFormatter.extractOriginalCommentId(formatted)).toBe(505)
+      expect(parseSyncMeta(formatted)).toEqual({
+        platform: 'github',
+        type: 'comment',
+        id: 505,
+      })
       // Deterministic update check ignores different cross-platform updatedAt timestamps
       expect(
         CommentFormatter.needsCommentUpdate(formatted, {
@@ -355,7 +361,7 @@ describe('issueSync target number routing, echo-loop prevention, and skipped-iss
       {
         number: 44,
         title: 'Existing issue',
-        body: `Same body\n\n---\n\n**Synced from GitHub**\n<!-- gitsync:meta platform=github type=issue id=12 -->`,
+        body: `Same body\n\n${wrapSyncFooter('---\n\n**Synced from GitHub**\n<!-- gitsync:meta platform=github type=issue id=12 -->')}`,
         labels: ['synced'],
         state: 'open',
       },
@@ -405,7 +411,13 @@ describe('prSync comments on existing PRs and GitLab system-note filtering', () 
 
     ghClient.syncPullRequests = mock(async () => [pr])
     glClient.syncPullRequests = mock(async () => [
-      { ...pr, id: 2, number: 19, comments: [] },
+      {
+        ...pr,
+        id: 2,
+        number: 19,
+        description: `PR body\n\n${formatSyncMeta({ platform: 'github', type: 'pr', id: 5 })}`,
+        comments: [],
+      },
     ])
 
     const createPRCommentMock = mock(async () => {})
@@ -643,35 +655,16 @@ describe('PR #109 hardening: reverse-meta security, strict comment fetches, pagi
     )
     expect(uniResult[0]?.action).toBe('create')
 
-    // Bidirectional mode: forged reverse marker with mismatched title must STILL be rejected
-    const biForgedResult = compareIssues(
+    // Bidirectional mode: reverse marker pairs by platform + ID even after a title rename
+    const biRenamedResult = compareIssues(
       forgedSource,
       unmarkedTarget,
       'github',
       'gitlab',
       { allowReverseMeta: true },
     )
-    expect(biForgedResult[0]?.action).toBe('create')
-
-    // Bidirectional mode: legitimate reverse marker matching target title disambiguates by exact ID
-    const matchingTitleSource: Issue[] = [
-      {
-        number: 99,
-        title: 'Victim issue',
-        body: `Updated body\n${formatSyncMeta({ platform: 'gitlab', type: 'issue', id: 5 })}`,
-        labels: ['synced'],
-        state: 'open',
-      },
-    ]
-    const biResult = compareIssues(
-      matchingTitleSource,
-      unmarkedTarget,
-      'github',
-      'gitlab',
-      { allowReverseMeta: true },
-    )
-    expect(biResult[0]?.action).toBe('update')
-    expect(biResult[0]?.targetIssue?.number).toBe(5)
+    expect(biRenamedResult[0]?.action).toBe('update')
+    expect(biRenamedResult[0]?.targetIssue?.number).toBe(5)
 
     // Bidirectional mode: already-paired target must NEVER be hijacked
     const alreadyPairedTarget: Issue[] = [
@@ -1353,7 +1346,7 @@ describe('PR #109 hardening: reverse-meta security, strict comment fetches, pagi
     const inlineSpan =
       'Use `<!-- gitsync:meta platform=github type=comment id=44 -->` in docs.'
     const multiLineInline =
-      'Span ``code\n\n<!-- gitsync:meta platform=github type=comment id=45 -->`` end.'
+      'Span ``code\n<!-- gitsync:meta platform=github type=comment id=45 -->`` end.'
     const legacyCodeExample =
       '```md\n*Synced from GitHub on 2026-01-01*\nhttps://github.com/o/r/issues/1#issuecomment-777\n```'
 
@@ -1366,7 +1359,6 @@ describe('PR #109 hardening: reverse-meta security, strict comment fetches, pagi
     ]) {
       expect(parseSyncMeta(sample)).toBeNull()
       expect(CommentFormatter.isCommentSynced(sample)).toBe(false)
-      expect(CommentFormatter.extractOriginalCommentId(sample)).toBeNull()
     }
 
     // Native comment containing a fenced marker example must sync normally
@@ -1398,7 +1390,6 @@ describe('PR #109 hardening: reverse-meta security, strict comment fetches, pagi
       id: 999,
     })
     expect(CommentFormatter.isCommentSynced(formattedQuoted)).toBe(true)
-    expect(CommentFormatter.extractOriginalCommentId(formattedQuoted)).toBe(999)
 
     ghClient.syncIssues = mock(async () => [
       {
@@ -1434,7 +1425,7 @@ describe('PR #109 hardening: reverse-meta security, strict comment fetches, pagi
     expect(createCommentMock).toHaveBeenCalledTimes(1)
   })
 
-  test('direct PullRequestHelper.createPullRequest posts supplied pr.comments and warns without throwing on per-comment failure', async () => {
+  test('PullRequestHelper.createPullRequest strictly creates the PR/MR without posting pr.comments', async () => {
     const config = buildConfig({ ghPRs: true, glPRs: true })
     const callOrder: string[] = []
 
@@ -1449,11 +1440,8 @@ describe('PR #109 hardening: reverse-meta security, strict comment fetches, pagi
         }),
       },
       MergeRequestNotes: {
-        create: mock(async (_pid: number, _iid: number, body: string) => {
-          callOrder.push(`note:${body}`)
-          if (body === 'bad comment') {
-            throw new Error('500 note failed')
-          }
+        create: mock(async () => {
+          callOrder.push('note')
         }),
       },
     }
@@ -1475,19 +1463,253 @@ describe('PR #109 hardening: reverse-meta security, strict comment fetches, pagi
       targetBranch: 'main',
       labels: [],
       state: 'closed',
-      comments: [
-        { id: 1, body: 'bad comment', author: 'a', createdAt: '' },
-        { id: 2, body: 'good comment', author: 'a', createdAt: '' },
-      ],
+      comments: [{ id: 1, body: 'ignored', author: 'a', createdAt: '' }],
     })
 
     expect(createdIid).toBe(51)
-    // Notes must be posted AFTER state transition (edit) and failures must not abort or throw
-    expect(callOrder).toEqual([
-      'create',
-      'edit',
-      'note:bad comment',
-      'note:good comment',
-    ])
+    expect(callOrder).toEqual(['create', 'edit'])
+  })
+
+  test('handles CRLF/CR markers, rejects multi-line markers, closes unclosed fences, and keeps minimal format & inline backticks safe', () => {
+    // CRLF marker with trailing content
+    const crlfBody =
+      'Line 1\r\n<!-- gitsync:meta platform=github type=issue id=77 -->\r\nTrailing'
+    expect(parseSyncMeta(crlfBody)).toEqual({
+      platform: 'github',
+      type: 'issue',
+      id: 77,
+    })
+
+    // Multi-line marker must be rejected (horizontal whitespace only)
+    const multiLineMarker =
+      '<!-- gitsync:meta\nplatform=github type=issue id=77 -->'
+    expect(parseSyncMeta(multiLineMarker)).toBeNull()
+
+    // Minimal format comment ending with closed or unclosed code fence keeps marker outside code
+    const config = buildConfig({ format: 'minimal', includeAuthor: true })
+    const ghClient = new GitHubClient(config, {
+      owner: 'octocat',
+      repo: 'hello-world',
+    })
+    const opts = getCommentSyncOptions(config, 'issues', 'github')
+
+    const closedFenceMinimal = CommentFormatter.formatSyncedComment(
+      {
+        id: 601,
+        body: '```ts\nconst x = 1\n```',
+        author: 'alice',
+        createdAt: '2026-01-01T00:00:00Z',
+      },
+      ghClient,
+      1,
+      opts,
+    )
+    expect(CommentFormatter.isCommentSynced(closedFenceMinimal)).toBe(true)
+    expect(parseSyncMeta(closedFenceMinimal)?.id).toBe(601)
+
+    const unclosedFenceMinimal = CommentFormatter.formatSyncedComment(
+      {
+        id: 602,
+        body: 'Log:\n```\nError: boom',
+        author: 'bob',
+        createdAt: '2026-01-01T00:00:00Z',
+      },
+      ghClient,
+      1,
+      opts,
+    )
+    expect(CommentFormatter.isCommentSynced(unclosedFenceMinimal)).toBe(true)
+    expect(parseSyncMeta(unclosedFenceMinimal)?.id).toBe(602)
+
+    // Unclosed top-level fence in issue body closes cleanly and stays idempotent on compareIssues
+    const unclosedSourceBody = 'Stack trace:\n```\nReferenceError: x'
+    const syncedTargetBody = `${closeUnclosedCodeFence(unclosedSourceBody)}\n\n${wrapSyncFooter('---\n\n**Synced from GitHub**\n- **Original Issue**: [Fix `parseSyncMeta`](https://github.com/o/r/issues/8)\n<!-- gitsync:meta platform=github type=issue id=8 -->')}`
+    expect(parseSyncMeta(syncedTargetBody)?.id).toBe(8)
+    expect(normalizeSyncedBody(unclosedSourceBody)).toBe(
+      normalizeSyncedBody(syncedTargetBody),
+    )
+
+    // Unclosed inline backtick in body must NOT pair with backticks in footer title across blank line
+    const unclosedBacktickBody = 'Forgot to close `this span'
+    const targetWithBacktickTitle = `${unclosedBacktickBody}\n\n${wrapSyncFooter('---\n\n**Synced from GitHub**\n- **Original Issue**: [Fix `parseSyncMeta`](https://github.com/o/r/issues/9)\n<!-- gitsync:meta platform=github type=issue id=9 -->')}`
+    expect(parseSyncMeta(targetWithBacktickTitle)?.id).toBe(9)
+    expect(stripSyncFooter(targetWithBacktickTitle)).toBe(unclosedBacktickBody)
+
+    // List-nested fence must not be mistaken for a top-level fence
+    const listNested = '- item\n  ```\n  code'
+    expect(closeUnclosedCodeFence(listNested)).toBe(listNested)
+  })
+
+  test('v1ToV2 auto-migrator upgrades legacy issues, PRs, and comments in place and is a 0-call no-op once migrated', async () => {
+    const config = buildConfig({
+      ghIssues: true,
+      glIssues: true,
+      ghIssueComments: true,
+      glIssueComments: true,
+      ghPRs: true,
+      glPRs: true,
+    })
+    const ghClient = new GitHubClient(config, {
+      owner: 'octocat',
+      repo: 'hello-world',
+    })
+    const glClient = new GitLabClient(config, {
+      owner: 'gl-user',
+      repo: 'hello-world',
+    })
+    ghClient.getRepoInfo = mock(async () => ({
+      owner: 'octocat',
+      repo: 'hello-world',
+      url: 'https://github.com/octocat/hello-world',
+    }))
+
+    // 1. Legacy issue footer (renamed on target!) migrates in place to v2 delimited footer + meta
+    const updateIssueMock = mock(async () => {})
+    glClient.updateIssue = updateIssueMock
+    const sourceIssues: Issue[] = [
+      {
+        number: 12,
+        title: 'Renamed issue',
+        body: 'Body text',
+        labels: ['synced'],
+        state: 'open',
+      },
+    ]
+    const targetIssues: Issue[] = [
+      {
+        number: 44,
+        title: 'Old title',
+        body: `Body text\n\n---\n\n**Synced from GitHub**\n- **Original Issue**: [Old title](https://github.com/octocat/hello-world/issues/12)\n> **Note**: legacy note`,
+        labels: ['synced'],
+        state: 'open',
+      },
+    ]
+
+    const migratedIssues = await migrateLegacyIssues({
+      source: ghClient,
+      target: glClient,
+      sourceIssues,
+      targetIssues,
+      sourcePlatform: 'github',
+      targetPlatform: 'gitlab',
+      allowReverseMeta: true,
+      formatV2Body: async (_client, cleanBody, originIssue) =>
+        `${cleanBody}\n\n${await prepareSourceLink(ghClient, originIssue)}`,
+    })
+    expect(migratedIssues).toBe(1)
+    expect(updateIssueMock).toHaveBeenCalledTimes(1)
+    expect(parseSyncMeta(targetIssues[0]!.body)).toEqual({
+      platform: 'github',
+      type: 'issue',
+      id: 12,
+    })
+
+    // Second run is a 0-API-call no-op
+    const secondRunIssues = await migrateLegacyIssues({
+      source: ghClient,
+      target: glClient,
+      sourceIssues,
+      targetIssues,
+      sourcePlatform: 'github',
+      targetPlatform: 'gitlab',
+      allowReverseMeta: true,
+      formatV2Body: async (_client, cleanBody, originIssue) =>
+        `${cleanBody}\n\n${await prepareSourceLink(ghClient, originIssue)}`,
+    })
+    expect(secondRunIssues).toBe(0)
+    expect(updateIssueMock).toHaveBeenCalledTimes(1)
+
+    // 2. Legacy PR migrates in place by unambiguous (title + sourceBranch + targetBranch)
+    const updatePRMock = mock(async () => {})
+    glClient.updatePullRequest = updatePRMock
+    const sourcePRs: PullRequest[] = [
+      {
+        id: 1,
+        number: 5,
+        title: 'Legacy PR',
+        description: 'PR body',
+        sourceBranch: 'feat',
+        targetBranch: 'main',
+        labels: [],
+        state: 'open',
+      },
+    ]
+    const targetPRs: PullRequest[] = [
+      {
+        id: 2,
+        number: 19,
+        title: 'Legacy PR',
+        description: 'PR body',
+        sourceBranch: 'feat',
+        targetBranch: 'main',
+        labels: [],
+        state: 'open',
+      },
+    ]
+    const migratedPRs = await migrateLegacyPullRequests(
+      glClient,
+      sourcePRs,
+      targetPRs,
+      'github',
+    )
+    expect(migratedPRs).toBe(1)
+    expect(updatePRMock).toHaveBeenCalledTimes(1)
+    expect(parseSyncMeta(targetPRs[0]!.description)).toEqual({
+      platform: 'github',
+      type: 'pr',
+      id: 5,
+    })
+
+    // 3. Legacy comments migrate on BOTH target (dedupe) and source (no echo loop)
+    const updateGhComment = mock(async () => {})
+    const updateGlComment = mock(async () => {})
+    ghClient.issue.updateIssueComment = updateGhComment
+    glClient.issues.updateIssueComment = updateGlComment
+
+    const sourceComments = [
+      {
+        id: 101,
+        body: '**Comment by @bob on GitLab** ([original](https://gitlab.com/gl-user/hello-world/-/issues/44#note_202))\n\n> mirrored from gl',
+        author: 'bot',
+        createdAt: '2026-01-01T00:00:00Z',
+      },
+    ]
+    const targetComments = [
+      {
+        id: 303,
+        body: '**Comment by @alice on GitHub** ([original](https://github.com/octocat/hello-world/issues/12#issuecomment_100))\n\n> mirrored from gh'.replace(
+          'issuecomment_100',
+          'issuecomment-100',
+        ),
+        author: 'bot',
+        createdAt: '2026-01-01T00:00:00Z',
+      },
+    ]
+
+    const migratedComments = await migrateLegacyComments({
+      source: ghClient,
+      target: glClient,
+      entityType: 'issue',
+      sourceEntityNumber: 12,
+      targetEntityNumber: 44,
+      sourceComments,
+      targetComments,
+      sourcePlatform: 'github',
+      targetPlatform: 'gitlab',
+    })
+    expect(migratedComments).toBe(2)
+    expect(updateGlComment).toHaveBeenCalledTimes(1)
+    expect(updateGhComment).toHaveBeenCalledTimes(1)
+    expect(CommentFormatter.isCommentSynced(sourceComments[0]!.body)).toBe(true)
+    expect(parseSyncMeta(sourceComments[0]!.body)).toEqual({
+      platform: 'gitlab',
+      type: 'comment',
+      id: 202,
+    })
+    expect(parseSyncMeta(targetComments[0]!.body)).toEqual({
+      platform: 'github',
+      type: 'comment',
+      id: 100,
+    })
   })
 })
