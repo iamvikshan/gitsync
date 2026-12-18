@@ -41,7 +41,10 @@ export class IssueHelper {
     return Boolean(this.config.gitlab.sync?.issues.comments?.enabled)
   }
 
-  async syncIssues(options?: { includeComments?: boolean }): Promise<Issue[]> {
+  async syncIssues(options?: {
+    includeComments?: boolean
+    strict?: boolean
+  }): Promise<Issue[]> {
     if (this.platform === 'github') {
       return this.syncGitHubIssues(options)
     } else {
@@ -51,6 +54,7 @@ export class IssueHelper {
 
   private async syncGitHubIssues(options?: {
     includeComments?: boolean
+    strict?: boolean
   }): Promise<Issue[]> {
     if (!this.isIssueSyncActive()) {
       return []
@@ -103,12 +107,16 @@ export class IssueHelper {
       core.warning(
         `\x1b[31m❌ Failed to Fetch GitHub Issues: ${error instanceof Error ? error.message : String(error)}\x1b[0m`,
       )
+      if (options?.strict) {
+        throw error
+      }
       return []
     }
   }
 
   private async syncGitLabIssues(options?: {
     includeComments?: boolean
+    strict?: boolean
   }): Promise<Issue[]> {
     if (!this.isIssueSyncActive()) {
       return []
@@ -164,6 +172,9 @@ export class IssueHelper {
       core.warning(
         `\x1b[31m❌ Failed to Fetch GitLab Issues: ${error instanceof Error ? error.message : String(error)}\x1b[0m`,
       )
+      if (options?.strict) {
+        throw error
+      }
       return []
     }
   }

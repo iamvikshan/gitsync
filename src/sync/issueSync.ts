@@ -362,10 +362,14 @@ export async function syncIssueCommentsOnly(
     return
   }
 
-  const sourceIssues = await source.syncIssues()
-  const targetIssues = await target.syncIssues()
+  const sourceIssues = await source.syncIssues({ strict: true })
+  const targetIssues = await target.syncIssues({
+    includeComments: false,
+    strict: true,
+  })
 
   const targetBySourceId = new Map<number, Issue>()
+  const ambiguousSourceIds = new Set<number>()
   const targetByNumber = new Map<number, Issue>()
   for (const targetIssue of targetIssues) {
     if (targetIssue.number !== undefined) {
@@ -373,8 +377,27 @@ export async function syncIssueCommentsOnly(
     }
     const meta = parseSyncMeta(targetIssue.body)
     if (meta?.type === 'issue' && meta.platform === sourcePlatform) {
-      targetBySourceId.set(meta.id, targetIssue)
+      if (ambiguousSourceIds.has(meta.id)) {
+        continue
+      }
+      if (targetBySourceId.has(meta.id)) {
+        targetBySourceId.delete(meta.id)
+        ambiguousSourceIds.add(meta.id)
+      } else {
+        targetBySourceId.set(meta.id, targetIssue)
+      }
     }
+  }
+
+  const isCorroboratedIssuePair = (sourceIssue: Issue, candidate: Issue) => {
+    if (candidate.title === sourceIssue.title) {
+      return true
+    }
+    const cleanSourceBody = normalizeSyncedBody(sourceIssue.body)
+    return (
+      cleanSourceBody.length > 0 &&
+      cleanSourceBody === normalizeSyncedBody(candidate.body)
+    )
   }
 
   core.startGroup('Issue Comment-Only Operations')
@@ -385,9 +408,14 @@ export async function syncIssueCommentsOnly(
           continue
         }
 
-        let targetIssue =
+        const forwardCandidate =
           sourceIssue.number !== undefined
             ? targetBySourceId.get(sourceIssue.number)
+            : undefined
+        let targetIssue =
+          forwardCandidate &&
+          isCorroboratedIssuePair(sourceIssue, forwardCandidate)
+            ? forwardCandidate
             : undefined
 
         if (!targetIssue) {
@@ -397,16 +425,8 @@ export async function syncIssueCommentsOnly(
             sourceMeta.platform === targetPlatform
           ) {
             const candidate = targetByNumber.get(sourceMeta.id)
-            if (candidate) {
-              const cleanSourceBody = stripSyncFooter(sourceIssue.body)
-              const cleanTargetBody = stripSyncFooter(candidate.body)
-              if (
-                candidate.title === sourceIssue.title ||
-                (cleanSourceBody.length > 0 &&
-                  cleanSourceBody === cleanTargetBody)
-              ) {
-                targetIssue = candidate
-              }
+            if (candidate && isCorroboratedIssuePair(sourceIssue, candidate)) {
+              targetIssue = candidate
             }
           }
         }

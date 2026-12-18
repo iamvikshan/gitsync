@@ -343,7 +343,7 @@ export function parseSyncMeta(text: string): SyncMeta | null {
   let lastMeta: SyncMeta | null = null
   for (const match of masked.matchAll(SYNC_META_LINE_GLOBAL_REGEX)) {
     const id = Number.parseInt(match[3]!, 10)
-    if (!Number.isFinite(id)) continue
+    if (!Number.isSafeInteger(id) || id <= 0) continue
     lastMeta = {
       platform: match[1] as SyncPlatform,
       type: match[2] as SyncEntityType,

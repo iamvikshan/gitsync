@@ -323,10 +323,14 @@ export async function syncPRCommentsOnly(
     return
   }
 
-  const sourcePRs = await source.syncPullRequests()
-  const targetPRs = await target.syncPullRequests()
+  const sourcePRs = await source.syncPullRequests({ strict: true })
+  const targetPRs = await target.syncPullRequests({
+    includeComments: false,
+    strict: true,
+  })
 
   const targetBySourceId = new Map<number, PullRequest>()
+  const ambiguousSourceIds = new Set<number>()
   const targetByNumber = new Map<number, PullRequest>()
   for (const targetPR of targetPRs) {
     if (targetPR.number !== undefined) {
@@ -334,8 +338,38 @@ export async function syncPRCommentsOnly(
     }
     const meta = parseSyncMeta(targetPR.description)
     if (meta?.type === 'pr' && meta.platform === sourcePlatform) {
-      targetBySourceId.set(meta.id, targetPR)
+      if (ambiguousSourceIds.has(meta.id)) {
+        continue
+      }
+      if (targetBySourceId.has(meta.id)) {
+        targetBySourceId.delete(meta.id)
+        ambiguousSourceIds.add(meta.id)
+      } else {
+        targetBySourceId.set(meta.id, targetPR)
+      }
     }
+  }
+
+  const isCorroboratedPRPair = (
+    sourcePR: PullRequest,
+    candidate: PullRequest,
+  ) => {
+    if (candidate.title === sourcePR.title) {
+      return true
+    }
+    if (
+      sourcePR.sourceBranch &&
+      sourcePR.targetBranch &&
+      candidate.sourceBranch === sourcePR.sourceBranch &&
+      candidate.targetBranch === sourcePR.targetBranch
+    ) {
+      return true
+    }
+    const cleanSourceDesc = normalizeSyncedBody(sourcePR.description)
+    return (
+      cleanSourceDesc.length > 0 &&
+      cleanSourceDesc === normalizeSyncedBody(candidate.description)
+    )
   }
 
   core.startGroup('Pull Request Comment-Only Operations')
@@ -346,9 +380,13 @@ export async function syncPRCommentsOnly(
           continue
         }
 
-        let targetPR =
+        const forwardCandidate =
           sourcePR.number !== undefined
             ? targetBySourceId.get(sourcePR.number)
+            : undefined
+        let targetPR =
+          forwardCandidate && isCorroboratedPRPair(sourcePR, forwardCandidate)
+            ? forwardCandidate
             : undefined
 
         if (!targetPR) {
@@ -358,20 +396,8 @@ export async function syncPRCommentsOnly(
             sourceMeta.platform === targetPlatform
           ) {
             const candidate = targetByNumber.get(sourceMeta.id)
-            if (candidate) {
-              const cleanSourceDesc = stripSyncFooter(sourcePR.description)
-              const cleanTargetDesc = stripSyncFooter(candidate.description)
-              if (
-                candidate.title === sourcePR.title ||
-                (sourcePR.sourceBranch &&
-                  sourcePR.targetBranch &&
-                  candidate.sourceBranch === sourcePR.sourceBranch &&
-                  candidate.targetBranch === sourcePR.targetBranch) ||
-                (cleanSourceDesc.length > 0 &&
-                  cleanSourceDesc === cleanTargetDesc)
-              ) {
-                targetPR = candidate
-              }
+            if (candidate && isCorroboratedPRPair(sourcePR, candidate)) {
+              targetPR = candidate
             }
           }
         }
