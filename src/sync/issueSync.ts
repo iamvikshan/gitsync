@@ -61,13 +61,15 @@ export async function prepareSourceLink(
   sourceIssue: Issue,
 ): Promise<string> {
   const repoInfo = await sourceClient.getRepoInfo()
-  const platform = sourceClient instanceof GitHubClient ? 'GitHub' : 'GitLab'
+  const isGitHub = sourceClient instanceof GitHubClient
+  const platform = isGitHub ? 'GitHub' : 'GitLab'
+  const issuePath = isGitHub ? 'issues' : '-/issues'
 
   return `
 ---
 
 **📋 Synced from ${platform}**
-- **Original Issue**: [${sourceIssue.title}](${repoInfo.url}/issues/${sourceIssue.number})
+- **Original Issue**: [${sourceIssue.title}](${repoInfo.url}/${issuePath}/${sourceIssue.number})
 - **Repository**: [${repoInfo.owner}/${repoInfo.repo}](${repoInfo.url})
 - **Platform**: ${platform}
 
@@ -82,7 +84,7 @@ export async function syncIssues(
   try {
     // Fetch issues from both repositories
     const sourceIssues = await source.syncIssues()
-    const targetIssues = await target.syncIssues()
+    const targetIssues = await target.syncIssues({ includeComments: false })
 
     // Compare issues and determine required actions
     const issueComparisons = compareIssues(sourceIssues, targetIssues)
@@ -243,7 +245,12 @@ async function syncIssueComments(
     return
   }
 
-  const commentSyncOptions = getCommentSyncOptions(source.config, 'issues')
+  const sourcePlatform = source instanceof GitHubClient ? 'github' : 'gitlab'
+  const commentSyncOptions = getCommentSyncOptions(
+    source.config,
+    'issues',
+    sourcePlatform,
+  )
 
   if (!commentSyncOptions.enabled) {
     return

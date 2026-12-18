@@ -1,6 +1,16 @@
 import * as core from '@actions/core'
 import { Gitlab } from '@gitbeaker/rest'
-import { Repository, Config, IClient, BranchFilterOptions } from '../../types'
+import {
+  Repository,
+  Config,
+  IClient,
+  BranchFilterOptions,
+  Issue,
+  PullRequest,
+  Release,
+  ReleaseAsset,
+  Tag,
+} from '../../types'
 import {
   BranchHelper,
   IssueHelper,
@@ -22,6 +32,19 @@ export class GitLabClient implements IClient {
   public release: ReleaseHelper
   public tags: TagHelper
   private projectId: number | null = null
+  private projectIdPromise: Promise<number> | null = null
+  private projectInfo: {
+    id: number
+    pathWithNamespace: string
+    webUrl: string
+    description: string | null
+  } | null = null
+  private projectInfoPromise: Promise<{
+    id: number
+    pathWithNamespace: string
+    webUrl: string
+    description: string | null
+  }> | null = null
   private perms: PermsHelper
   private projectCreator: RepoHelper
 
@@ -40,13 +63,14 @@ export class GitLabClient implements IClient {
       host,
     })
 
-    // Initialize helpers with a method to get projectId
+    // Initialize helpers with project metadata resolvers
     this.branches = new BranchHelper(
       this.gitlab,
       'gitlab',
       this.repo,
       this.config,
       () => this.getProjectId(),
+      async () => (await this.resolveProjectInfo()).pathWithNamespace || null,
     )
     this.issues = new IssueHelper(
       this.gitlab,
@@ -54,6 +78,7 @@ export class GitLabClient implements IClient {
       this.repo,
       this.config,
       () => this.getProjectId(),
+      async () => (await this.resolveProjectInfo()).webUrl,
     )
     this.mergeRequest = new PullRequestHelper(
       this.gitlab,
@@ -102,28 +127,107 @@ export class GitLabClient implements IClient {
       return this.projectId
     }
 
-    try {
-      if (this.config.gitlab?.projectId) {
-        this.projectId = this.config.gitlab.projectId
-        return this.projectId
-      }
-
-      // Try to create project if it doesn't exist, then get the project ID
-      const result = await this.projectCreator.createIfNotExists()
-      this.projectId = typeof result === 'number' ? result : null
-      if (!this.projectId) {
-        throw new Error('Failed to get project ID')
-      }
-      core.info(`Project ID retrieved: ${this.projectId}`)
-      return this.projectId
-    } catch (error) {
-      throw new Error(
-        `Failed to fetch project ID for ${this.repo.owner}/${this.repo.repo}: ${
-          error instanceof Error ? error.message : 'Unknown error'
-        }`,
-        { cause: error },
-      )
+    if (this.projectIdPromise) {
+      return this.projectIdPromise
     }
+
+    this.projectIdPromise = (async () => {
+      try {
+        if (this.config.gitlab?.projectId) {
+          this.projectId = this.config.gitlab.projectId
+          return this.projectId
+        }
+
+        // Try to create project if it doesn't exist, then get the project ID
+        const result = await this.projectCreator.createIfNotExists()
+        this.projectId = typeof result === 'number' ? result : null
+        if (!this.projectId) {
+          throw new Error('Failed to get project ID')
+        }
+        core.info(`Project ID retrieved: ${this.projectId}`)
+        return this.projectId
+      } catch (error) {
+        throw new Error(
+          `Failed to fetch project ID for ${this.repo.owner}/${this.repo.repo}: ${
+            error instanceof Error ? error.message : 'Unknown error'
+          }`,
+          { cause: error },
+        )
+      }
+    })().finally(() => {
+      this.projectIdPromise = null
+    })
+
+    return this.projectIdPromise
+  }
+
+  private async resolveProjectInfo(): Promise<{
+    id: number
+    pathWithNamespace: string
+    webUrl: string
+    description: string | null
+  }> {
+    if (this.projectInfo) {
+      return this.projectInfo
+    }
+
+    if (this.projectInfoPromise) {
+      return this.projectInfoPromise
+    }
+
+    this.projectInfoPromise = (async () => {
+      const projectId = await this.getProjectId()
+      const host = this.formatHostUrl(this.config.gitlab.host || 'gitlab.com')
+      const fallbackPath =
+        this.repo.owner && this.repo.repo
+          ? `${this.repo.owner}/${this.repo.repo}`
+          : ''
+
+      try {
+        const project = await this.gitlab.Projects.show(projectId)
+        const pathWithNamespace =
+          (typeof project.path_with_namespace === 'string'
+            ? project.path_with_namespace
+            : '') || fallbackPath
+        const webUrl =
+          (typeof project.web_url === 'string' && project.web_url
+            ? project.web_url.replace(/\/+$/, '')
+            : '') || (pathWithNamespace ? `${host}/${pathWithNamespace}` : host)
+
+        this.projectInfo = {
+          id: projectId,
+          pathWithNamespace,
+          webUrl,
+          description:
+            typeof project.description === 'string'
+              ? project.description
+              : null,
+        }
+        return this.projectInfo
+      } catch (error) {
+        const errMsg = error instanceof Error ? error.message : String(error)
+        if (!fallbackPath) {
+          throw new Error(
+            `Failed to resolve GitLab project metadata for projectId ${projectId}: ${errMsg}`,
+            { cause: error },
+          )
+        }
+        core.warning(
+          `Failed to fetch GitLab project metadata for ${fallbackPath} (ID: ${projectId}): ${errMsg}. Using configured path fallback.`,
+        )
+        this.projectInfo = {
+          id: projectId,
+          pathWithNamespace: fallbackPath,
+          webUrl: `${host}/${fallbackPath}`,
+          description: null,
+        }
+        return this.projectInfo
+      }
+    })().finally(() => {
+      this.projectInfoPromise = null
+    })
+
+    return this.projectInfoPromise
   }
 
   /**
@@ -131,26 +235,38 @@ export class GitLabClient implements IClient {
    * @returns Repository details including URL
    */
   async getRepoInfo() {
-    const description = await this.getProjectDescription()
+    const info = await this.resolveProjectInfo()
+    let owner = this.repo.owner
+    let repo = this.repo.repo
+
+    if ((!owner || !repo) && info.pathWithNamespace) {
+      const lastSlash = info.pathWithNamespace.lastIndexOf('/')
+      if (lastSlash > 0) {
+        owner = info.pathWithNamespace.slice(0, lastSlash)
+        repo = info.pathWithNamespace.slice(lastSlash + 1)
+      }
+    }
+
     return {
-      ...this.repo,
-      description,
-      url: `${this.config.gitlab.host || 'https://gitlab.com'}/${this.repo.owner}/${this.repo.repo}`,
+      owner,
+      repo,
+      description: info.description,
+      url: info.webUrl,
     }
   }
 
   async getProjectDescription(): Promise<string | null> {
-    try {
-      const project = await this.gitlab.Projects.show(this.projectId!)
-      return project.description || null
-    } catch {
-      return null
-    }
+    const info = await this.resolveProjectInfo()
+    return info.description
   }
 
   async updateProjectDescription(description: string): Promise<void> {
     try {
-      await this.gitlab.Projects.edit(this.projectId!, { description })
+      const projectId = await this.getProjectId()
+      await this.gitlab.Projects.edit(projectId, { description })
+      if (this.projectInfo) {
+        this.projectInfo.description = description
+      }
     } catch {
       // Silent failure - description sync is not critical
     }
@@ -222,15 +338,15 @@ export class GitLabClient implements IClient {
   }
 
   // Delegate to pull request helper
-  async syncPullRequests() {
-    return this.mergeRequest.syncPullRequests()
+  async syncPullRequests(options?: { includeComments?: boolean }) {
+    return this.mergeRequest.syncPullRequests(options)
   }
 
-  async createPullRequest(pr: unknown) {
+  async createPullRequest(pr: PullRequest) {
     return this.mergeRequest.createPullRequest(pr)
   }
 
-  async updatePullRequest(number: number, pr: unknown) {
+  async updatePullRequest(number: number, pr: PullRequest) {
     return this.mergeRequest.updatePullRequest(number, pr)
   }
 
@@ -239,15 +355,15 @@ export class GitLabClient implements IClient {
   }
 
   // Delegate to issue helper
-  async syncIssues() {
-    return this.issues.syncIssues()
+  async syncIssues(options?: { includeComments?: boolean }) {
+    return this.issues.syncIssues(options)
   }
 
-  async createIssue(issue: unknown) {
+  async createIssue(issue: Issue) {
     return this.issues.createIssue(issue)
   }
 
-  async updateIssue(issueNumber: number, issue: unknown) {
+  async updateIssue(issueNumber: number, issue: Issue) {
     return this.issues.updateIssue(issueNumber, issue)
   }
 
@@ -256,21 +372,21 @@ export class GitLabClient implements IClient {
     return this.release.syncReleases()
   }
 
-  async createRelease(release: unknown) {
+  async createRelease(release: Release) {
     return this.release.createRelease(release)
   }
 
-  async updateRelease(release: unknown) {
+  async updateRelease(release: Release) {
     return this.release.updateRelease(release)
   }
 
-  async downloadReleaseAsset(releaseId: string, asset: unknown) {
+  async downloadReleaseAsset(releaseId: string, asset: ReleaseAsset) {
     return this.release.downloadReleaseAsset(releaseId, asset)
   }
 
   async uploadReleaseAsset(
     releaseId: string,
-    asset: unknown,
+    asset: ReleaseAsset,
     content?: Buffer,
   ) {
     return this.release.uploadReleaseAsset(releaseId, asset, content)
@@ -281,11 +397,11 @@ export class GitLabClient implements IClient {
     return this.tags.syncTags()
   }
 
-  async createTag(tag: unknown) {
+  async createTag(tag: Tag) {
     return this.tags.createTag(tag)
   }
 
-  async updateTag(tag: unknown) {
+  async updateTag(tag: Tag) {
     return this.tags.updateTag(tag)
   }
 }

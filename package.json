@@ -27,6 +27,7 @@
   },
   "scripts": {
     "start": "bun src/index.ts",
+    "test": "bun test",
     "lint:fix": "oxlint --fix .",
     "lint": "oxlint .",
     "f": "oxfmt --write .",

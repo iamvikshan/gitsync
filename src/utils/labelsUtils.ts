@@ -15,8 +15,12 @@ export class LabelHelper {
    * Normalizes GitHub labels to a standard format
    * GitHub labels come as an array of objects: { name: string, ... }
    */
-  static normalizeGitHubLabels(labels: Array<{ name: string }>): string[] {
-    return labels.map(label => label.name)
+  static normalizeGitHubLabels(
+    labels: Array<string | { name?: string | null }>,
+  ): string[] {
+    return labels
+      .map(label => (typeof label === 'string' ? label : (label?.name ?? '')))
+      .filter(Boolean)
   }
 
   /**
@@ -39,14 +43,16 @@ export class LabelHelper {
    * Always includes the 'synced' label for synced content
    */
   static combineLabels(
-    sourceLabels: string[] | Array<{ name: string }> | string | undefined,
+    sourceLabels: Array<string | { name?: string | null }> | string | undefined,
     platform: 'github' | 'gitlab',
   ): string[] {
     // Normalize source labels based on platform
     const normalizedSourceLabels = Array.isArray(sourceLabels)
       ? platform === 'github'
-        ? this.normalizeGitHubLabels(sourceLabels as Array<{ name: string }>)
-        : (sourceLabels as string[])
+        ? this.normalizeGitHubLabels(sourceLabels)
+        : sourceLabels.filter(
+            (label): label is string => typeof label === 'string',
+          )
       : this.normalizeGitLabLabels(sourceLabels)
 
     // Always include 'synced' label for synced content
