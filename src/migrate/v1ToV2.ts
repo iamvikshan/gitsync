@@ -154,7 +154,13 @@ function buildLinkFreeCandidateIndex(
   }
 
   for (const origin of originComments) {
-    if (origin.id === undefined || !origin.author) continue
+    if (
+      origin.id === undefined ||
+      !origin.author ||
+      hasAnySyncMeta(origin.body)
+    ) {
+      continue
+    }
     const rawFormatted = CommentFormatter.formatSyncedComment(
       { ...origin, id: undefined, sourceUrl: undefined },
       originClient,
@@ -204,7 +210,11 @@ async function migrateIssueSide(
 
   let migrated = 0
   for (const issue of issuesToScan) {
-    if (issue.number === undefined || hasAnySyncMeta(issue.body)) {
+    if (
+      issue.number === undefined ||
+      issue.confidential ||
+      hasAnySyncMeta(issue.body)
+    ) {
       continue
     }
 
@@ -214,6 +224,9 @@ async function migrateIssueSide(
     }
 
     const matchedOrigin = originByNumber.get(legacy.id)
+    if (matchedOrigin?.confidential) {
+      continue
+    }
     const originIssue: Issue = matchedOrigin ?? {
       ...issue,
       number: legacy.id,
@@ -487,6 +500,107 @@ async function stampCommentMeta(
  * source (prevents echo loops back to origin) by stamping `gitsync:meta`.
  * Supports both URL-linked legacy comments and strict 1-to-1 link-free comments.
  */
+const MINIMAL_ATTRIBUTION_SUFFIX_REGEX = /(?:^|\n\n)— @[^\n]+$/
+
+async function migrateLinkFreeCommentSide(params: {
+  ownerClient: GitHubClient | GitLabClient
+  originClient: GitHubClient | GitLabClient
+  entityType: 'issue' | 'pr'
+  ownerEntityNumber: number
+  originEntityNumber: number
+  ownerComments: Comment[]
+  originComments: Comment[]
+  expectedOriginPlatform: SyncPlatform
+  originFormatOptions: CommentSyncOptions
+  alreadyClaimedOriginIds: Set<number>
+}): Promise<number> {
+  const {
+    ownerClient,
+    originClient,
+    entityType,
+    ownerEntityNumber,
+    originEntityNumber,
+    ownerComments,
+    originComments,
+    expectedOriginPlatform,
+    originFormatOptions,
+    alreadyClaimedOriginIds,
+  } = params
+
+  const allowMinimalAttribution =
+    originFormatOptions.attribution.format === 'minimal' &&
+    originFormatOptions.attribution.includeAuthor
+
+  const candidateOwnerComments: Array<{ comment: Comment; key: string }> = []
+  for (const comment of ownerComments) {
+    if (hasAnySyncMeta(comment.body)) continue
+    const legacyPlatform = detectLegacyCommentPlatform(comment.body)
+    if (
+      legacyPlatform === expectedOriginPlatform &&
+      extractLegacyCommentId(comment.body) !== null
+    ) {
+      continue
+    }
+    const normalizedKey = normalizeLegacyCommentText(comment.body)
+    const isEligible =
+      legacyPlatform === expectedOriginPlatform ||
+      (allowMinimalAttribution &&
+        legacyPlatform === null &&
+        MINIMAL_ATTRIBUTION_SUFFIX_REGEX.test(normalizedKey))
+    if (!isEligible) continue
+    candidateOwnerComments.push({ comment, key: normalizedKey })
+  }
+
+  if (candidateOwnerComments.length === 0) {
+    return 0
+  }
+
+  const originIndex = buildLinkFreeCandidateIndex(
+    originComments,
+    originClient,
+    originEntityNumber,
+    originFormatOptions,
+  )
+
+  // Build bipartite (ownerComment <-> originId) edges before stamping so matching
+  // is order-independent and fails closed whenever either side has multiple candidates.
+  const matchedOriginByComment = new Map<Comment, number>()
+  const claimantsByOriginId = new Map<number, Comment[]>()
+
+  for (const { comment, key } of candidateOwnerComments) {
+    const rawOriginIds = originIndex.get(key) ?? []
+    if (rawOriginIds.length !== 1) continue
+    const originId = rawOriginIds[0]!
+    if (alreadyClaimedOriginIds.has(originId)) continue
+
+    matchedOriginByComment.set(comment, originId)
+    const claimants = claimantsByOriginId.get(originId) ?? []
+    claimants.push(comment)
+    claimantsByOriginId.set(originId, claimants)
+  }
+
+  let migrated = 0
+  for (const [comment, originId] of matchedOriginByComment.entries()) {
+    const claimants = claimantsByOriginId.get(originId)
+    if (!claimants || claimants.length !== 1) continue
+    alreadyClaimedOriginIds.add(originId)
+    if (
+      await stampCommentMeta(
+        ownerClient,
+        entityType,
+        ownerEntityNumber,
+        comment,
+        expectedOriginPlatform,
+        originId,
+      )
+    ) {
+      migrated++
+    }
+  }
+
+  return migrated
+}
+
 export async function migrateLegacyComments(params: {
   source: GitHubClient | GitLabClient
   target: GitHubClient | GitLabClient
@@ -498,6 +612,7 @@ export async function migrateLegacyComments(params: {
   sourcePlatform: SyncPlatform
   targetPlatform: SyncPlatform
   commentSyncOptions?: CommentSyncOptions
+  reverseCommentSyncOptions?: CommentSyncOptions
 }): Promise<number> {
   const {
     source,
@@ -510,6 +625,7 @@ export async function migrateLegacyComments(params: {
     sourcePlatform,
     targetPlatform,
     commentSyncOptions,
+    reverseCommentSyncOptions,
   } = params
 
   let migrated = 0
@@ -523,10 +639,7 @@ export async function migrateLegacyComments(params: {
     }
   }
 
-  let linkFreeSourceIndex: Map<string, number[]> | null = null
-  const linkFreeTargetBuckets = new Map<string, Comment[]>()
   const urlMigratedTargets: Array<{ comment: Comment; sourceId: number }> = []
-
   for (const comment of targetComments) {
     if (hasAnySyncMeta(comment.body)) continue
     const legacyPlatform = detectLegacyCommentPlatform(comment.body)
@@ -536,11 +649,6 @@ export async function migrateLegacyComments(params: {
     if (sourceId !== null) {
       urlMigratedTargets.push({ comment, sourceId })
       alreadyClaimedSourceIds.add(sourceId)
-    } else if (commentSyncOptions) {
-      const key = normalizeLegacyCommentText(comment.body)
-      const bucket = linkFreeTargetBuckets.get(key) ?? []
-      bucket.push(comment)
-      linkFreeTargetBuckets.set(key, bucket)
     }
   }
 
@@ -559,45 +667,45 @@ export async function migrateLegacyComments(params: {
     }
   }
 
-  if (linkFreeTargetBuckets.size > 0 && commentSyncOptions) {
-    linkFreeSourceIndex = buildLinkFreeCandidateIndex(
-      sourceComments,
-      source,
-      sourceEntityNumber ?? targetEntityNumber,
-      commentSyncOptions,
-    )
-    for (const [key, bucket] of linkFreeTargetBuckets.entries()) {
-      if (bucket.length !== 1) continue
-      const matchingOriginIds = (linkFreeSourceIndex.get(key) ?? []).filter(
-        id => !alreadyClaimedSourceIds.has(id),
-      )
-      if (matchingOriginIds.length !== 1) continue
-      const matchedId = matchingOriginIds[0]!
-      alreadyClaimedSourceIds.add(matchedId)
-      if (
-        await stampCommentMeta(
-          target,
-          entityType,
-          targetEntityNumber,
-          bucket[0]!,
-          sourcePlatform,
-          matchedId,
-        )
-      ) {
-        migrated++
-      }
-    }
+  if (commentSyncOptions) {
+    migrated += await migrateLinkFreeCommentSide({
+      ownerClient: target,
+      originClient: source,
+      entityType,
+      ownerEntityNumber: targetEntityNumber,
+      originEntityNumber: sourceEntityNumber ?? targetEntityNumber,
+      ownerComments: targetComments,
+      originComments: sourceComments,
+      expectedOriginPlatform: sourcePlatform,
+      originFormatOptions: commentSyncOptions,
+      alreadyClaimedOriginIds: alreadyClaimedSourceIds,
+    })
   }
 
   if (sourceEntityNumber !== undefined) {
+    const alreadyClaimedTargetIds = new Set<number>()
+    for (const comment of sourceComments) {
+      for (const meta of extractAllSyncMeta(comment.body)) {
+        if (meta.type === 'comment' && meta.platform === targetPlatform) {
+          alreadyClaimedTargetIds.add(meta.id)
+        }
+      }
+    }
+
+    const urlMigratedSources: Array<{ comment: Comment; originId: number }> = []
     for (const comment of sourceComments) {
       if (hasAnySyncMeta(comment.body)) continue
       const legacyPlatform = detectLegacyCommentPlatform(comment.body)
       if (legacyPlatform !== targetPlatform) continue
 
       const originId = extractLegacyCommentId(comment.body)
-      if (originId === null) continue
+      if (originId !== null) {
+        urlMigratedSources.push({ comment, originId })
+        alreadyClaimedTargetIds.add(originId)
+      }
+    }
 
+    for (const { comment, originId } of urlMigratedSources) {
       if (
         await stampCommentMeta(
           source,
@@ -610,6 +718,21 @@ export async function migrateLegacyComments(params: {
       ) {
         migrated++
       }
+    }
+
+    if (reverseCommentSyncOptions) {
+      migrated += await migrateLinkFreeCommentSide({
+        ownerClient: source,
+        originClient: target,
+        entityType,
+        ownerEntityNumber: sourceEntityNumber,
+        originEntityNumber: targetEntityNumber,
+        ownerComments: sourceComments,
+        originComments: targetComments,
+        expectedOriginPlatform: targetPlatform,
+        originFormatOptions: reverseCommentSyncOptions,
+        alreadyClaimedOriginIds: alreadyClaimedTargetIds,
+      })
     }
   }
 

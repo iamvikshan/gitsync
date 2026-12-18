@@ -64,6 +64,7 @@ export interface Issue {
   state?: 'open' | 'closed'
   labels: string[]
   comments?: Comment[]
+  confidential?: boolean
 }
 
 export interface IssueComparison {
