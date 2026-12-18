@@ -5,10 +5,10 @@ import { GitLabClient } from '../structures/GitLab'
 import { CommentFormatter, CommentSyncOptions } from '../utils/commentUtils'
 import {
   closeUnclosedCodeFence,
+  extractAllSyncMeta,
   formatSyncMeta,
   hasAnySyncMeta,
   maskMarkdownCode,
-  parseSyncMeta,
   stripLeadingNewlines,
   stripTrailingNewlines,
   SyncPlatform,
@@ -155,16 +155,29 @@ function buildLinkFreeCandidateIndex(
 
   for (const origin of originComments) {
     if (origin.id === undefined || !origin.author) continue
-    const formatted = CommentFormatter.formatSyncedComment(
+    const rawFormatted = CommentFormatter.formatSyncedComment(
       { ...origin, id: undefined, sourceUrl: undefined },
       originClient,
       entityNumber,
       noLinkOptions,
+      false,
     )
-    const key = normalizeLegacyCommentText(formatted)
-    const list = index.get(key) ?? []
-    list.push(origin.id)
-    index.set(key, list)
+    const keys = new Set<string>([normalizeLegacyCommentText(rawFormatted)])
+    if (originClient instanceof GitHubClient) {
+      const escapedFormatted = CommentFormatter.formatSyncedComment(
+        { ...origin, id: undefined, sourceUrl: undefined },
+        originClient,
+        entityNumber,
+        noLinkOptions,
+        true,
+      )
+      keys.add(normalizeLegacyCommentText(escapedFormatted))
+    }
+    for (const key of keys) {
+      const list = index.get(key) ?? []
+      list.push(origin.id)
+      index.set(key, list)
+    }
   }
 
   return index
@@ -313,14 +326,13 @@ export async function migrateLegacyPullRequests(
   const unmarkedTargets: PullRequest[] = []
 
   for (const targetPR of targetPRs) {
-    const meta = parseSyncMeta(targetPR.description)
-    if (meta) {
-      if (meta.type === 'pr' && meta.platform === sourcePlatform) {
-        alreadyReferencedSourceIds.add(meta.id)
+    const metas = extractAllSyncMeta(targetPR.description)
+    if (metas.length > 0) {
+      for (const meta of metas) {
+        if (meta.type === 'pr' && meta.platform === sourcePlatform) {
+          alreadyReferencedSourceIds.add(meta.id)
+        }
       }
-      continue
-    }
-    if (hasAnySyncMeta(targetPR.description)) {
       continue
     }
     if (targetPR.number !== undefined) {
@@ -500,9 +512,10 @@ export async function migrateLegacyComments(params: {
 
   const alreadyClaimedSourceIds = new Set<number>()
   for (const comment of targetComments) {
-    const meta = parseSyncMeta(comment.body)
-    if (meta?.type === 'comment' && meta.platform === sourcePlatform) {
-      alreadyClaimedSourceIds.add(meta.id)
+    for (const meta of extractAllSyncMeta(comment.body)) {
+      if (meta.type === 'comment' && meta.platform === sourcePlatform) {
+        alreadyClaimedSourceIds.add(meta.id)
+      }
     }
   }
 

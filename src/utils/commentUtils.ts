@@ -1,4 +1,5 @@
 // src/utils/commentUtils.ts
+import MarkdownIt from 'markdown-it'
 import { Comment, Config } from '../../types'
 import { GitHubClient } from '../structures/GitHub'
 import { GitLabClient } from '../structures/GitLab'
@@ -6,10 +7,11 @@ import {
   closeUnclosedCodeFence,
   formatSyncMeta,
   hasAnySyncMeta,
-  maskMarkdownCode,
   parseSyncMeta,
   SyncPlatform,
 } from './syncMetadata'
+
+const commonmarkParser = new MarkdownIt('commonmark')
 
 export interface CommentSyncOptions {
   enabled: boolean
@@ -33,6 +35,7 @@ export class CommentFormatter {
     sourceClient: GitHubClient | GitLabClient,
     _issueNumber: number,
     options: CommentSyncOptions,
+    neutralizeQuickActions = true,
   ): string {
     const isGitHub = sourceClient instanceof GitHubClient
     const platformLabel = isGitHub ? 'GitHub' : 'GitLab'
@@ -60,9 +63,10 @@ export class CommentFormatter {
         break
     }
 
-    const safeFormatted = isGitHub
-      ? this.neutralizeGitLabQuickActions(formattedComment)
-      : formattedComment
+    const safeFormatted =
+      isGitHub && neutralizeQuickActions
+        ? this.neutralizeGitLabQuickActions(formattedComment)
+        : formattedComment
 
     if (comment.id !== undefined) {
       const marker = formatSyncMeta({
@@ -158,18 +162,91 @@ export class CommentFormatter {
   static neutralizeGitLabQuickActions(body: string): string {
     if (!body) return body
     const normalized = body.replace(/\r\n?/g, '\n')
-    const masked = maskMarkdownCode(normalized)
-    const origLines = normalized.split('\n')
-    const maskedLines = masked.split('\n')
+    const lines = normalized.split('\n')
+    const codeLines = new Set<number>()
 
-    return origLines
-      .map((line, idx) => {
-        const maskedLine = maskedLines[idx] ?? ''
-        // Only escape when the leading slash is visible in unmasked prose
-        if (/^[ \t]*\/(?=[^\s/]+(?:[ \t]|$))/.test(maskedLine)) {
-          return line.replace(/^([ \t]*)\/(?=[^\s/]+(?:[ \t]|$))/, '$1\\/')
+    for (const token of commonmarkParser.parse(normalized, {})) {
+      if (
+        (token.type === 'fence' || token.type === 'code_block') &&
+        token.map
+      ) {
+        for (let lineIdx = token.map[0]; lineIdx < token.map[1]; lineIdx++) {
+          codeLines.add(lineIdx)
         }
-        return line
+      } else if (
+        token.type === 'inline' &&
+        token.map &&
+        token.children?.some(child => child.type === 'code_inline')
+      ) {
+        // Strictly within this single CommonMark block, protect lines whose
+        // start sits inside a matched inline backtick code span.
+        const [start, end] = token.map
+        const blockText = lines.slice(start, end).join('\n')
+        const lineStarts: number[] = [0]
+        for (let k = 0; k < blockText.length; k++) {
+          if (blockText[k] === '\n') lineStarts.push(k + 1)
+        }
+
+        let i = 0
+        while (i < blockText.length) {
+          if (blockText[i] !== '`') {
+            i++
+            continue
+          }
+          let bs = 0
+          while (i - 1 - bs >= 0 && blockText[i - 1 - bs] === '\\') bs++
+          if (bs % 2 === 1) {
+            i++
+            continue
+          }
+          let runLen = 0
+          while (
+            i + runLen < blockText.length &&
+            blockText[i + runLen] === '`'
+          ) {
+            runLen++
+          }
+          let j = i + runLen
+          let closeStart = -1
+          while (j < blockText.length) {
+            if (blockText[j] === '`') {
+              let closeLen = 0
+              while (
+                j + closeLen < blockText.length &&
+                blockText[j + closeLen] === '`'
+              ) {
+                closeLen++
+              }
+              if (closeLen === runLen) {
+                closeStart = j
+                break
+              }
+              j += closeLen
+            } else {
+              j++
+            }
+          }
+          if (closeStart !== -1) {
+            for (let li = 0; li < lineStarts.length; li++) {
+              const ls = lineStarts[li]!
+              if (ls > i + runLen && ls < closeStart) {
+                codeLines.add(start + li)
+              }
+            }
+            i = closeStart + runLen
+          } else {
+            i += runLen
+          }
+        }
+      }
+    }
+
+    return lines
+      .map((line, idx) => {
+        if (codeLines.has(idx)) {
+          return line
+        }
+        return line.replace(/^([ \t]*)\/(?=[^\s/]+(?:[ \t]|$))/, '$1\\/')
       })
       .join('\n')
   }
