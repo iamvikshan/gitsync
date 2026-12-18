@@ -7,6 +7,7 @@ import { LabelHelper } from '../utils/labelsUtils'
 import {
   closeUnclosedCodeFence,
   formatSyncMeta,
+  hasAnySyncMeta,
   normalizeSyncedBody,
   parseSyncMeta,
   stripSyncFooter,
@@ -48,7 +49,7 @@ function findMatchingTargetPR(
     return targetPRs.find(
       pr =>
         pr.number === sourceMeta.id &&
-        !parseSyncMeta(pr.description) &&
+        !hasAnySyncMeta(pr.description) &&
         pr.sourceBranch === sourcePR.sourceBranch &&
         pr.targetBranch === sourcePR.targetBranch,
     )
@@ -208,6 +209,15 @@ export async function syncPullRequests(
         )
 
         if (!targetPR) {
+          if (
+            !parseSyncMeta(sourcePR.description) &&
+            hasAnySyncMeta(sourcePR.description, 'pr')
+          ) {
+            core.debug(
+              `Skipping PR "${sourcePR.title}" due to ambiguous duplicate sync metadata`,
+            )
+            continue
+          }
           core.info(`Creating PR: ${sourcePR.title} (${sourcePR.state})`)
           const prToCreate: PullRequest = {
             ...sourcePR,
@@ -372,6 +382,57 @@ export async function syncPRCommentsOnly(
     )
   }
 
+  // Pass 1: Resolve all corroborated (source -> target) claims across both
+  // forward and reverse paths for ALL source PRs (even those with 0 comments)
+  // so ambiguous multi-target or shared-target claims fail closed.
+  const resolvedPairs: Array<{ sourcePR: PullRequest; targetNumber: number }> =
+    []
+  const targetClaimCount = new Map<number, number>()
+
+  for (const sourcePR of sourcePRs) {
+    const claimedTargets = new Set<number>()
+
+    if (sourcePR.number !== undefined) {
+      const forwardCandidate = targetBySourceId.get(sourcePR.number)
+      if (
+        forwardCandidate?.number !== undefined &&
+        isCorroboratedPRPair(sourcePR, forwardCandidate)
+      ) {
+        claimedTargets.add(forwardCandidate.number)
+      }
+    }
+
+    const sourceMeta = parseSyncMeta(sourcePR.description)
+    if (sourceMeta?.type === 'pr' && sourceMeta.platform === targetPlatform) {
+      const reverseCandidate = targetByNumber.get(sourceMeta.id)
+      if (
+        reverseCandidate?.number !== undefined &&
+        isCorroboratedPRPair(sourcePR, reverseCandidate)
+      ) {
+        claimedTargets.add(reverseCandidate.number)
+      }
+    }
+
+    for (const targetNumber of claimedTargets) {
+      targetClaimCount.set(
+        targetNumber,
+        (targetClaimCount.get(targetNumber) ?? 0) + 1,
+      )
+    }
+
+    if (claimedTargets.size === 1) {
+      const [targetNumber] = claimedTargets
+      resolvedPairs.push({ sourcePR, targetNumber: targetNumber! })
+    }
+  }
+
+  const uniqueTargetBySource = new Map<PullRequest, number>()
+  for (const { sourcePR, targetNumber } of resolvedPairs) {
+    if (targetClaimCount.get(targetNumber) === 1) {
+      uniqueTargetBySource.set(sourcePR, targetNumber)
+    }
+  }
+
   core.startGroup('Pull Request Comment-Only Operations')
   try {
     for (const sourcePR of sourcePRs) {
@@ -380,33 +441,13 @@ export async function syncPRCommentsOnly(
           continue
         }
 
-        const forwardCandidate =
-          sourcePR.number !== undefined
-            ? targetBySourceId.get(sourcePR.number)
-            : undefined
-        let targetPR =
-          forwardCandidate && isCorroboratedPRPair(sourcePR, forwardCandidate)
-            ? forwardCandidate
-            : undefined
-
-        if (!targetPR) {
-          const sourceMeta = parseSyncMeta(sourcePR.description)
-          if (
-            sourceMeta?.type === 'pr' &&
-            sourceMeta.platform === targetPlatform
-          ) {
-            const candidate = targetByNumber.get(sourceMeta.id)
-            if (candidate && isCorroboratedPRPair(sourcePR, candidate)) {
-              targetPR = candidate
-            }
-          }
-        }
-        if (!targetPR?.number) {
+        const targetNumber = uniqueTargetBySource.get(sourcePR)
+        if (targetNumber === undefined) {
           core.debug(`Skipping comments for unmatched PR "${sourcePR.title}"`)
           continue
         }
 
-        await syncPRComments(source, target, sourcePR, targetPR.number)
+        await syncPRComments(source, target, sourcePR, targetNumber)
       } catch (error) {
         core.warning(
           `Failed to sync comments for PR "${sourcePR.title}": ${

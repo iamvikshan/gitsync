@@ -7,6 +7,7 @@ import { LabelHelper } from '../utils/labelsUtils'
 import {
   closeUnclosedCodeFence,
   formatSyncMeta,
+  hasAnySyncMeta,
   normalizeSyncedBody,
   parseSyncMeta,
   stripSyncFooter,
@@ -52,7 +53,7 @@ function findMatchingTargetIssue(
     return targetIssues.find(targetIssue => {
       if (
         targetIssue.number !== sourceMeta.id ||
-        parseSyncMeta(targetIssue.body)
+        hasAnySyncMeta(targetIssue.body)
       ) {
         return false
       }
@@ -96,9 +97,10 @@ export function compareIssues(
     if (!targetIssue) {
       const sourceMeta = parseSyncMeta(sourceIssue.body)
       if (
-        sourceMeta?.type === 'issue' &&
-        targetPlatform &&
-        sourceMeta.platform === targetPlatform
+        (sourceMeta?.type === 'issue' &&
+          targetPlatform &&
+          sourceMeta.platform === targetPlatform) ||
+        (!sourceMeta && hasAnySyncMeta(sourceIssue.body, 'issue'))
       ) {
         comparisons.push({
           sourceIssue,
@@ -400,6 +402,59 @@ export async function syncIssueCommentsOnly(
     )
   }
 
+  // Pass 1: Resolve all corroborated (source -> target) claims across both
+  // forward and reverse paths for ALL source issues (even those with 0 comments)
+  // so ambiguous multi-target or shared-target claims fail closed.
+  const resolvedPairs: Array<{ sourceIssue: Issue; targetNumber: number }> = []
+  const targetClaimCount = new Map<number, number>()
+
+  for (const sourceIssue of sourceIssues) {
+    const claimedTargets = new Set<number>()
+
+    if (sourceIssue.number !== undefined) {
+      const forwardCandidate = targetBySourceId.get(sourceIssue.number)
+      if (
+        forwardCandidate?.number !== undefined &&
+        isCorroboratedIssuePair(sourceIssue, forwardCandidate)
+      ) {
+        claimedTargets.add(forwardCandidate.number)
+      }
+    }
+
+    const sourceMeta = parseSyncMeta(sourceIssue.body)
+    if (
+      sourceMeta?.type === 'issue' &&
+      sourceMeta.platform === targetPlatform
+    ) {
+      const reverseCandidate = targetByNumber.get(sourceMeta.id)
+      if (
+        reverseCandidate?.number !== undefined &&
+        isCorroboratedIssuePair(sourceIssue, reverseCandidate)
+      ) {
+        claimedTargets.add(reverseCandidate.number)
+      }
+    }
+
+    for (const targetNumber of claimedTargets) {
+      targetClaimCount.set(
+        targetNumber,
+        (targetClaimCount.get(targetNumber) ?? 0) + 1,
+      )
+    }
+
+    if (claimedTargets.size === 1) {
+      const [targetNumber] = claimedTargets
+      resolvedPairs.push({ sourceIssue, targetNumber: targetNumber! })
+    }
+  }
+
+  const uniqueTargetBySource = new Map<Issue, number>()
+  for (const { sourceIssue, targetNumber } of resolvedPairs) {
+    if (targetClaimCount.get(targetNumber) === 1) {
+      uniqueTargetBySource.set(sourceIssue, targetNumber)
+    }
+  }
+
   core.startGroup('Issue Comment-Only Operations')
   try {
     for (const sourceIssue of sourceIssues) {
@@ -408,36 +463,15 @@ export async function syncIssueCommentsOnly(
           continue
         }
 
-        const forwardCandidate =
-          sourceIssue.number !== undefined
-            ? targetBySourceId.get(sourceIssue.number)
-            : undefined
-        let targetIssue =
-          forwardCandidate &&
-          isCorroboratedIssuePair(sourceIssue, forwardCandidate)
-            ? forwardCandidate
-            : undefined
-
-        if (!targetIssue) {
-          const sourceMeta = parseSyncMeta(sourceIssue.body)
-          if (
-            sourceMeta?.type === 'issue' &&
-            sourceMeta.platform === targetPlatform
-          ) {
-            const candidate = targetByNumber.get(sourceMeta.id)
-            if (candidate && isCorroboratedIssuePair(sourceIssue, candidate)) {
-              targetIssue = candidate
-            }
-          }
-        }
-        if (!targetIssue?.number) {
+        const targetNumber = uniqueTargetBySource.get(sourceIssue)
+        if (targetNumber === undefined) {
           core.debug(
             `Skipping comments for unmatched issue "${sourceIssue.title}"`,
           )
           continue
         }
 
-        await syncIssueComments(source, target, sourceIssue, targetIssue.number)
+        await syncIssueComments(source, target, sourceIssue, targetNumber)
       } catch (error) {
         core.warning(
           `Failed to sync comments for issue "${sourceIssue.title}": ${

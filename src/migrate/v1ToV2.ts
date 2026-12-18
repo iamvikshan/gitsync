@@ -6,6 +6,7 @@ import { CommentFormatter, CommentSyncOptions } from '../utils/commentUtils'
 import {
   closeUnclosedCodeFence,
   formatSyncMeta,
+  hasAnySyncMeta,
   maskMarkdownCode,
   parseSyncMeta,
   stripLeadingNewlines,
@@ -117,7 +118,7 @@ export function isLegacyMirroredComment(
   body: string,
   expectedOriginPlatform: SyncPlatform,
 ): boolean {
-  if (parseSyncMeta(body)) return false
+  if (hasAnySyncMeta(body)) return false
   return detectLegacyCommentPlatform(body) === expectedOriginPlatform
 }
 
@@ -190,7 +191,7 @@ async function migrateIssueSide(
 
   let migrated = 0
   for (const issue of issuesToScan) {
-    if (issue.number === undefined || parseSyncMeta(issue.body)) {
+    if (issue.number === undefined || hasAnySyncMeta(issue.body)) {
       continue
     }
 
@@ -319,6 +320,9 @@ export async function migrateLegacyPullRequests(
       }
       continue
     }
+    if (hasAnySyncMeta(targetPR.description)) {
+      continue
+    }
     if (targetPR.number !== undefined) {
       unmarkedTargets.push(targetPR)
     }
@@ -335,7 +339,7 @@ export async function migrateLegacyPullRequests(
   for (const src of sourcePRs) {
     if (
       src.number === undefined ||
-      parseSyncMeta(src.description) ||
+      hasAnySyncMeta(src.description) ||
       alreadyReferencedSourceIds.has(src.number)
     ) {
       continue
@@ -507,7 +511,7 @@ export async function migrateLegacyComments(params: {
   const urlMigratedTargets: Array<{ comment: Comment; sourceId: number }> = []
 
   for (const comment of targetComments) {
-    if (parseSyncMeta(comment.body)) continue
+    if (hasAnySyncMeta(comment.body)) continue
     const legacyPlatform = detectLegacyCommentPlatform(comment.body)
     if (legacyPlatform !== sourcePlatform) continue
 
@@ -570,7 +574,7 @@ export async function migrateLegacyComments(params: {
 
   if (sourceEntityNumber !== undefined) {
     for (const comment of sourceComments) {
-      if (parseSyncMeta(comment.body)) continue
+      if (hasAnySyncMeta(comment.body)) continue
       const legacyPlatform = detectLegacyCommentPlatform(comment.body)
       if (legacyPlatform !== targetPlatform) continue
 

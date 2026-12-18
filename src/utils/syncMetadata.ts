@@ -340,18 +340,43 @@ export function parseSyncMeta(text: string): SyncMeta | null {
   const normalized = normalizeLineEndings(text)
   const masked = maskMarkdownCode(normalized)
 
-  let lastMeta: SyncMeta | null = null
+  let matchedMeta: SyncMeta | null = null
+  let matchCount = 0
   for (const match of masked.matchAll(SYNC_META_LINE_GLOBAL_REGEX)) {
     const id = Number.parseInt(match[3]!, 10)
     if (!Number.isSafeInteger(id) || id <= 0) continue
-    lastMeta = {
+    matchCount++
+    if (matchCount > 1) {
+      return null
+    }
+    matchedMeta = {
       platform: match[1] as SyncPlatform,
       type: match[2] as SyncEntityType,
       id,
     }
   }
 
-  return lastMeta
+  return matchedMeta
+}
+
+/**
+ * Returns true if the text contains at least one valid gitsync:meta line outside
+ * markdown code blocks, even when parseSyncMeta fails closed on duplicates.
+ */
+export function hasAnySyncMeta(text: string, type?: SyncEntityType): boolean {
+  if (!text) return false
+  const normalized = normalizeLineEndings(text)
+  const masked = maskMarkdownCode(normalized)
+
+  for (const match of masked.matchAll(SYNC_META_LINE_GLOBAL_REGEX)) {
+    const id = Number.parseInt(match[3]!, 10)
+    if (!Number.isSafeInteger(id) || id <= 0) continue
+    if (!type || match[2] === type) {
+      return true
+    }
+  }
+
+  return false
 }
 
 export function hasSyncMeta(text: string, type?: SyncEntityType): boolean {
