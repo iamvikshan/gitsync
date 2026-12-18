@@ -13,6 +13,7 @@ import {
   SyncPlatform,
 } from '../utils/syncMetadata'
 import {
+  isLegacyMirroredComment,
   migrateLegacyComments,
   migrateLegacyPullRequests,
 } from '../migrate/v1ToV2'
@@ -403,10 +404,13 @@ export async function syncPRComments(
       targetComments: existingComments,
       sourcePlatform,
       targetPlatform,
+      commentSyncOptions,
     })
 
     const nativeComments = sourcePR.comments.filter(
-      comment => !CommentFormatter.isCommentSynced(comment.body),
+      comment =>
+        !CommentFormatter.isCommentSynced(comment.body) &&
+        !isLegacyMirroredComment(comment.body, targetPlatform),
     )
 
     if (nativeComments.length === 0) {

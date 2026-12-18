@@ -8,6 +8,7 @@ import {
   wrapSyncFooter,
 } from '../src/utils/syncMetadata'
 import {
+  isLegacyMirroredComment,
   migrateLegacyComments,
   migrateLegacyIssues,
   migrateLegacyPullRequests,
@@ -645,7 +646,7 @@ describe('PR #109 hardening: reverse-meta security, strict comment fetches, pagi
       },
     ]
 
-    // Unidirectional mode: reverse match must be rejected
+    // Unidirectional mode: reverse match must be rejected without creating a duplicate
     const uniResult = compareIssues(
       forgedSource,
       unmarkedTarget,
@@ -653,11 +654,31 @@ describe('PR #109 hardening: reverse-meta security, strict comment fetches, pagi
       'gitlab',
       { allowReverseMeta: false },
     )
-    expect(uniResult[0]?.action).toBe('create')
+    expect(uniResult[0]?.action).toBe('skip')
 
-    // Bidirectional mode: reverse marker pairs by platform + ID even after a title rename
-    const biRenamedResult = compareIssues(
+    // Bidirectional mode: forged reverse marker (or edited mirror whose title AND body both diverged)
+    // must neither overwrite the target nor create a duplicate issue
+    const biForgedResult = compareIssues(
       forgedSource,
+      unmarkedTarget,
+      'github',
+      'gitlab',
+      { allowReverseMeta: true },
+    )
+    expect(biForgedResult[0]?.action).toBe('skip')
+
+    // Bidirectional mode: legitimate reverse marker survives title rename when normalized body matches
+    const renamedWithSameBody: Issue[] = [
+      {
+        number: 99,
+        title: 'Renamed victim issue',
+        body: `Original secret body\n${formatSyncMeta({ platform: 'gitlab', type: 'issue', id: 5 })}`,
+        labels: ['synced'],
+        state: 'open',
+      },
+    ]
+    const biRenamedResult = compareIssues(
+      renamedWithSameBody,
       unmarkedTarget,
       'github',
       'gitlab',
@@ -683,7 +704,7 @@ describe('PR #109 hardening: reverse-meta security, strict comment fetches, pagi
       'gitlab',
       { allowReverseMeta: true },
     )
-    expect(hijackResult[0]?.action).toBe('create')
+    expect(hijackResult[0]?.action).toBe('skip')
   })
 
   test('legacy title fallback never selects a target that already carries a gitsync:meta marker', () => {
@@ -1535,9 +1556,36 @@ describe('PR #109 hardening: reverse-meta security, strict comment fetches, pagi
     expect(parseSyncMeta(targetWithBacktickTitle)?.id).toBe(9)
     expect(stripSyncFooter(targetWithBacktickTitle)).toBe(unclosedBacktickBody)
 
-    // List-nested fence must not be mistaken for a top-level fence
-    const listNested = '- item\n  ```\n  code'
-    expect(closeUnclosedCodeFence(listNested)).toBe(listNested)
+    // List-nested fences (direct, blank-line, nested, ordered, tab-indented) close at container indent and exit at column 0
+    const listNested = '- item\n  ```js\n  code'
+    expect(closeUnclosedCodeFence(listNested)).toBe(
+      '- item\n  ```js\n  code\n  ```',
+    )
+    expect(
+      parseSyncMeta(
+        `${listNested}\n${formatSyncMeta({ platform: 'github', type: 'issue', id: 10 })}`,
+      )?.id,
+    ).toBe(10)
+
+    const blankLineListFence = '- outer\n  - inner\n\n    ```\n    code'
+    expect(closeUnclosedCodeFence(blankLineListFence)).toBe(
+      '- outer\n  - inner\n\n    ```\n    code\n    ```',
+    )
+
+    const orderedListFence = '10. item\n    ```\n    code'
+    expect(closeUnclosedCodeFence(orderedListFence)).toBe(
+      '10. item\n    ```\n    code\n    ```',
+    )
+
+    const tabListFence = '- item\n\t```js\n\tcode'
+    expect(closeUnclosedCodeFence(tabListFence)).toBe(
+      '- item\n\t```js\n\tcode\n  ```',
+    )
+
+    // U+2028 / U+2029 line separators stay consistent between scanner, closeUnclosedCodeFence, and footer stripping
+    const unicodeSepBody = `Line 1\u2028${formatSyncMeta({ platform: 'github', type: 'issue', id: 78 })}\u2029Trailing`
+    expect(parseSyncMeta(unicodeSepBody)?.id).toBe(78)
+    expect(closeUnclosedCodeFence('```\ncode\u2028')).toBe('```\ncode\u2028```')
   })
 
   test('v1ToV2 auto-migrator upgrades legacy issues, PRs, and comments in place and is a 0-call no-op once migrated', async () => {
@@ -1621,7 +1669,7 @@ describe('PR #109 hardening: reverse-meta security, strict comment fetches, pagi
 
     // 2. Legacy PR migrates in place by unambiguous (title + sourceBranch + targetBranch)
     const updatePRMock = mock(async () => {})
-    glClient.updatePullRequest = updatePRMock
+    glClient.updatePullRequestDescription = updatePRMock
     const sourcePRs: PullRequest[] = [
       {
         id: 1,
@@ -1711,5 +1759,352 @@ describe('PR #109 hardening: reverse-meta security, strict comment fetches, pagi
       type: 'comment',
       id: 100,
     })
+  })
+
+  test('v1ToV2 hardening: stacked footers, merged MR description-only update, 1-to-1 PR bijection, link-free comments, and failure duplicate guard', async () => {
+    const config = buildConfig({
+      ghIssues: true,
+      glIssues: true,
+      ghIssueComments: true,
+      glIssueComments: true,
+      ghPRs: true,
+      glPRs: true,
+      includeSourceLink: false,
+    })
+    const ghClient = new GitHubClient(config, {
+      owner: 'octocat',
+      repo: 'hello-world',
+    })
+    const glClient = new GitLabClient(config, {
+      owner: 'gl-user',
+      repo: 'hello-world',
+    })
+    ghClient.getRepoInfo = mock(async () => ({
+      owner: 'octocat',
+      repo: 'hello-world',
+      url: 'https://github.com/octocat/hello-world',
+    }))
+
+    // 1. Stacked / ping-pong v1 footers with user note in between -> all stripped, note preserved
+    let savedIssueBody = ''
+    glClient.updateIssue = mock(async (_n: number, issue: Issue) => {
+      savedIssueBody = issue.body
+    })
+    const stackedTarget: Issue[] = [
+      {
+        number: 50,
+        title: 'Stacked',
+        body: `Top text
+
+---
+
+**Synced from GitLab**
+- **Original Issue**: [Stacked](https://gitlab.com/gl-user/hello-world/-/issues/50)
+
+Middle user note
+
+---
+
+**Synced from GitHub**
+- **Original Issue**: [Stacked](https://github.com/octocat/hello-world/issues/15)
+> **Note**: old note`,
+        labels: ['synced'],
+        state: 'open',
+      },
+    ]
+    const migratedStacked = await migrateLegacyIssues({
+      source: ghClient,
+      target: glClient,
+      sourceIssues: [
+        {
+          number: 15,
+          title: 'Stacked',
+          body: 'Top text',
+          labels: [],
+          state: 'open',
+        },
+      ],
+      targetIssues: stackedTarget,
+      sourcePlatform: 'github',
+      targetPlatform: 'gitlab',
+      allowReverseMeta: false,
+      formatV2Body: async (_client, cleanBody, originIssue) =>
+        `${cleanBody}\n\n${await prepareSourceLink(ghClient, originIssue)}`,
+    })
+    expect(migratedStacked).toBe(1)
+    expect(stripSyncFooter(savedIssueBody)).toBe('Top text\n\nMiddle user note')
+    expect(savedIssueBody.match(/Synced from/g)?.length).toBe(1)
+
+    // 2. Merged GitLab MR persists description via updatePullRequestDescription without stateEvent
+    const editCalls: Array<Record<string, unknown>> = []
+    const mockGitlab = {
+      MergeRequests: {
+        edit: mock(
+          async (
+            _pid: number,
+            _iid: number,
+            payload: Record<string, unknown>,
+          ) => {
+            editCalls.push(payload)
+          },
+        ),
+      },
+    }
+    const glHelper = new PullRequestHelper(
+      mockGitlab as never,
+      'gitlab',
+      { owner: 'gl-user', repo: 'hello-world' },
+      config,
+      async () => 42,
+    )
+    await glHelper.updatePullRequestDescription(
+      77,
+      'body\n\n<!-- gitsync:meta platform=github type=pr id=7 -->',
+    )
+    expect(editCalls).toEqual([
+      {
+        description:
+          'body\n\n<!-- gitsync:meta platform=github type=pr id=7 -->',
+      },
+    ])
+
+    // 3. Strict 1-to-1 PR bijection + already-referenced source exclusion
+    const prDescUpdates: number[] = []
+    glClient.updatePullRequestDescription = mock(async (num: number) => {
+      prDescUpdates.push(num)
+    })
+    const ambigSources: PullRequest[] = [
+      {
+        id: 1,
+        number: 1,
+        title: 'Dup',
+        description: '',
+        sourceBranch: 'a',
+        targetBranch: 'main',
+        labels: [],
+        state: 'open',
+      },
+      {
+        id: 2,
+        number: 2,
+        title: 'AlreadyPaired',
+        description: '',
+        sourceBranch: 'b',
+        targetBranch: 'main',
+        labels: [],
+        state: 'open',
+      },
+    ]
+    const ambigTargets: PullRequest[] = [
+      {
+        id: 10,
+        number: 10,
+        title: 'Dup',
+        description: '',
+        sourceBranch: 'a',
+        targetBranch: 'main',
+        labels: [],
+        state: 'closed',
+      },
+      {
+        id: 11,
+        number: 11,
+        title: 'Dup',
+        description: '',
+        sourceBranch: 'a',
+        targetBranch: 'main',
+        labels: [],
+        state: 'open',
+      },
+      {
+        id: 12,
+        number: 12,
+        title: 'AlreadyPaired',
+        description: formatSyncMeta({ platform: 'github', type: 'pr', id: 2 }),
+        sourceBranch: 'b',
+        targetBranch: 'main',
+        labels: [],
+        state: 'merged',
+      },
+      {
+        id: 13,
+        number: 13,
+        title: 'AlreadyPaired',
+        description: '',
+        sourceBranch: 'b',
+        targetBranch: 'main',
+        labels: [],
+        state: 'open',
+      },
+    ]
+    const ambigMigrated = await migrateLegacyPullRequests(
+      glClient,
+      ambigSources,
+      ambigTargets,
+      'github',
+    )
+    expect(ambigMigrated).toBe(0)
+    expect(prDescUpdates).toEqual([])
+
+    // 4. Link-free legacy comments (1-to-1 match stamped, ambiguous +1 skipped, legacy source never echoed)
+    const commentOptions = getCommentSyncOptions(config, 'issues', 'github')
+    const ghOriginComments = [
+      {
+        id: 10,
+        body: 'Unique feedback for @dev #1',
+        author: 'alice',
+        createdAt: '2026-01-01T00:00:00Z',
+      },
+      { id: 11, body: '+1', author: 'bob', createdAt: '2026-01-01T00:00:00Z' },
+      { id: 12, body: '+1', author: 'bob', createdAt: '2026-01-01T00:00:00Z' },
+      {
+        id: 13,
+        body: '**Comment by @carol on GitLab**\n\n> unpaired legacy copy',
+        author: 'bot',
+        createdAt: '2026-01-01T00:00:00Z',
+      },
+    ]
+    const glTargetComments = [
+      {
+        id: 200,
+        body: '**Comment by @alice on GitHub**\n\n> Unique feedback for \\@dev \\#1\n---\n*Synced from GitHub on 2026-01-01*',
+        author: 'bot',
+        createdAt: '2026-01-02T00:00:00Z',
+      },
+      {
+        id: 201,
+        body: '**Comment by @bob on GitHub**\n\n> +1\n---\n*Synced from GitHub on 2026-01-01*',
+        author: 'bot',
+        createdAt: '2026-01-02T00:00:00Z',
+      },
+    ]
+    const updatedTargetIds: number[] = []
+    glClient.issues.updateIssueComment = mock(
+      async (_n: number, cid: number) => {
+        updatedTargetIds.push(cid)
+      },
+    )
+    const migratedLinkFree = await migrateLegacyComments({
+      source: ghClient,
+      target: glClient,
+      entityType: 'issue',
+      sourceEntityNumber: 1,
+      targetEntityNumber: 2,
+      sourceComments: ghOriginComments,
+      targetComments: glTargetComments,
+      sourcePlatform: 'github',
+      targetPlatform: 'gitlab',
+      commentSyncOptions: commentOptions,
+    })
+    expect(migratedLinkFree).toBe(1)
+    expect(updatedTargetIds).toEqual([200])
+    expect(parseSyncMeta(glTargetComments[0]!.body)?.id).toBe(10)
+    expect(parseSyncMeta(glTargetComments[1]!.body)).toBeNull()
+    expect(isLegacyMirroredComment(ghOriginComments[3]!.body, 'gitlab')).toBe(
+      true,
+    )
+    // Native user comment citing a sync-date line in prose must NOT be classified as a legacy mirror
+    expect(
+      isLegacyMirroredComment(
+        'In the old docs we wrote:\n\n*Synced from GitLab on 2024-01-01*\n\nPlease check if that still applies.',
+        'gitlab',
+      ),
+    ).toBe(false)
+
+    // 5. Transient write failure still stamps in memory so current run does not create a duplicate
+    glClient.updatePullRequestDescription = mock(async () => {
+      throw new Error('503 Service Unavailable')
+    })
+    const failSourcePRs: PullRequest[] = [
+      {
+        id: 3,
+        number: 33,
+        title: 'Transient',
+        description: '',
+        sourceBranch: 'feat-t',
+        targetBranch: 'main',
+        labels: [],
+        state: 'open',
+      },
+    ]
+    const failTargetPRs: PullRequest[] = [
+      {
+        id: 30,
+        number: 300,
+        title: 'Transient',
+        description: '',
+        sourceBranch: 'feat-t',
+        targetBranch: 'main',
+        labels: [],
+        state: 'open',
+      },
+    ]
+    const failMigrated = await migrateLegacyPullRequests(
+      glClient,
+      failSourcePRs,
+      failTargetPRs,
+      'github',
+    )
+    expect(failMigrated).toBe(0)
+    expect(parseSyncMeta(failTargetPRs[0]!.description)).toEqual({
+      platform: 'github',
+      type: 'pr',
+      id: 33,
+    })
+  })
+
+  test('syncPullRequests isolates per-PR mutation errors and rethrows top-level fetch failures', async () => {
+    const config = buildConfig({ ghPRs: true, ghPRComments: false })
+    const ghClient = new GitHubClient(config, {
+      owner: 'octocat',
+      repo: 'hello-world',
+    })
+    const glClient = new GitLabClient(config, {
+      owner: 'gl-user',
+      repo: 'hello-world',
+    })
+
+    const pr1: PullRequest = {
+      id: 1,
+      number: 101,
+      title: 'First PR',
+      description: 'body 1',
+      sourceBranch: 'feat-1',
+      targetBranch: 'main',
+      labels: [],
+      state: 'open',
+    }
+    const pr2: PullRequest = {
+      id: 2,
+      number: 102,
+      title: 'Second PR',
+      description: 'body 2',
+      sourceBranch: 'feat-2',
+      targetBranch: 'main',
+      labels: [],
+      state: 'open',
+    }
+
+    ghClient.syncPullRequests = mock(async () => [pr1, pr2])
+    glClient.syncPullRequests = mock(async () => [])
+    const createdTitles: string[] = []
+    glClient.createPullRequest = mock(async (pr: PullRequest) => {
+      if (pr.number === 101) {
+        throw new Error('422 Unprocessable Entity')
+      }
+      createdTitles.push(pr.title)
+      return 202
+    })
+
+    await syncPullRequests(ghClient, glClient)
+    expect(createdTitles).toEqual(['Second PR'])
+
+    // Top-level fetch failure must propagate instead of silently returning []
+    ghClient.syncPullRequests = mock(async () => {
+      throw new Error('500 GitHub API outage')
+    })
+    await expect(syncPullRequests(ghClient, glClient)).rejects.toThrow(
+      '500 GitHub API outage',
+    )
   })
 })
