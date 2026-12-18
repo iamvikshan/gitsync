@@ -428,7 +428,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: iamvikshan/gitsync@v1.2.0
+      - uses: iamvikshan/gitsync@v1.1.4
         with:
           CONFIG_PATH: .github/sync-branches.yml
           GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
@@ -470,7 +470,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: iamvikshan/gitsync@v1.2.0
+      - uses: iamvikshan/gitsync@v1.1.4
         with:
           CONFIG_PATH: .github/sync-releases.yml
           GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
