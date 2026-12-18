@@ -1545,18 +1545,18 @@ ${formatSyncMeta({ platform: 'gitlab', type: 'issue', id: 70 })}`,
     )
     expect(htmlCommentFenceBypass).toContain('-->\n\\/close\n~~~')
 
-    // Single-paragraph multiline inline code span remains intact without stray backslash
-    const inlineCodeSpan = CommentFormatter.formatSyncedComment(
+    // Escaped backtick before multiline inline code span fails closed so GitLab extractor cannot run /close
+    const escapedBacktickBypass = CommentFormatter.formatSyncedComment(
       {
         id: 204,
         author: 'alice',
-        body: '`foo\n/close\nbar`',
+        body: '\\` literal\n`foo\n/close\nbar`',
       },
       ghClient,
       1,
       minimalOpts,
     )
-    expect(inlineCodeSpan).toContain('`foo\n/close\nbar`')
+    expect(escapedBacktickBypass).toContain('`foo\n\\/close\nbar`')
   })
 
   test('ambiguous duplicate target markers block duplicate creates on issues, PRs, comments, and comment-only pairing', async () => {
@@ -1825,6 +1825,7 @@ ${formatSyncMeta({ platform: 'gitlab', type: 'issue', id: 70 })}`,
     })
     expect(inlineMigrated).toBe(1)
     expect(stampedBodies[0]?.id).toBe(801)
+    expect(stampedBodies[0]?.body).toContain('Details\n\\/example value')
     expect(stampedBodies[0]?.body).toContain(
       formatSyncMeta({ platform: 'github', type: 'comment', id: 301 }),
     )

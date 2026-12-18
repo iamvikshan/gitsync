@@ -8,7 +8,7 @@ import {
   closeUnclosedCodeFence,
   extractAllSyncMeta,
   formatSyncMeta,
-  hasAmbiguousSyncMetaRef,
+  collectAmbiguousSyncMetaIds,
   hasAnySyncMeta,
   normalizeSyncedBody,
   parseSyncMeta,
@@ -200,6 +200,12 @@ export async function syncPullRequests(
 
     core.startGroup('Pull Request Operations')
 
+    const ambiguousTargetPRIds = collectAmbiguousSyncMetaIds(
+      targetPRs.map(target => target.description),
+      sourcePlatform,
+      'pr',
+    )
+
     for (const sourcePR of sourcePRs) {
       try {
         const targetPR = findMatchingTargetPR(
@@ -213,14 +219,7 @@ export async function syncPullRequests(
         if (!targetPR) {
           const hasAmbiguousTarget =
             sourcePR.number !== undefined &&
-            targetPRs.some(target =>
-              hasAmbiguousSyncMetaRef(
-                target.description,
-                sourcePlatform,
-                'pr',
-                sourcePR.number!,
-              ),
-            )
+            ambiguousTargetPRIds.has(sourcePR.number)
           if (
             hasAmbiguousTarget ||
             (!parseSyncMeta(sourcePR.description) &&
@@ -609,6 +608,12 @@ export async function syncPRComments(
       `Syncing ${nativeComments.length} comments for PR "${sourcePR.title}" -> target #${targetPRNumber}`,
     )
 
+    const ambiguousTargetCommentIds = collectAmbiguousSyncMetaIds(
+      existingComments.map(comment => comment.body),
+      sourcePlatform,
+      'comment',
+    )
+
     for (const sourceComment of nativeComments) {
       const formattedComment = CommentFormatter.formatSyncedComment(
         sourceComment,
@@ -642,14 +647,7 @@ export async function syncPRComments(
       } else {
         if (
           sourceComment.id !== undefined &&
-          existingComments.some(comment =>
-            hasAmbiguousSyncMetaRef(
-              comment.body,
-              sourcePlatform,
-              'comment',
-              sourceComment.id!,
-            ),
-          )
+          ambiguousTargetCommentIds.has(sourceComment.id)
         ) {
           core.debug(
             `Skipping comment #${sourceComment.id} on target PR #${targetPRNumber} due to ambiguous target sync metadata`,

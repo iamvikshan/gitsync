@@ -165,6 +165,9 @@ export class CommentFormatter {
     const lines = normalized.split('\n')
     const codeLines = new Set<number>()
 
+    // Only exempt CommonMark block-level code tokens; multiline inline backtick
+    // spans are intentionally escaped to fail closed against GitLab's extractor
+    // when escaped backticks precede a span.
     for (const token of commonmarkParser.parse(normalized, {})) {
       if (
         (token.type === 'fence' || token.type === 'code_block') &&
@@ -172,71 +175,6 @@ export class CommentFormatter {
       ) {
         for (let lineIdx = token.map[0]; lineIdx < token.map[1]; lineIdx++) {
           codeLines.add(lineIdx)
-        }
-      } else if (
-        token.type === 'inline' &&
-        token.map &&
-        token.children?.some(child => child.type === 'code_inline')
-      ) {
-        // Strictly within this single CommonMark block, protect lines whose
-        // start sits inside a matched inline backtick code span.
-        const [start, end] = token.map
-        const blockText = lines.slice(start, end).join('\n')
-        const lineStarts: number[] = [0]
-        for (let k = 0; k < blockText.length; k++) {
-          if (blockText[k] === '\n') lineStarts.push(k + 1)
-        }
-
-        let i = 0
-        while (i < blockText.length) {
-          if (blockText[i] !== '`') {
-            i++
-            continue
-          }
-          let bs = 0
-          while (i - 1 - bs >= 0 && blockText[i - 1 - bs] === '\\') bs++
-          if (bs % 2 === 1) {
-            i++
-            continue
-          }
-          let runLen = 0
-          while (
-            i + runLen < blockText.length &&
-            blockText[i + runLen] === '`'
-          ) {
-            runLen++
-          }
-          let j = i + runLen
-          let closeStart = -1
-          while (j < blockText.length) {
-            if (blockText[j] === '`') {
-              let closeLen = 0
-              while (
-                j + closeLen < blockText.length &&
-                blockText[j + closeLen] === '`'
-              ) {
-                closeLen++
-              }
-              if (closeLen === runLen) {
-                closeStart = j
-                break
-              }
-              j += closeLen
-            } else {
-              j++
-            }
-          }
-          if (closeStart !== -1) {
-            for (let li = 0; li < lineStarts.length; li++) {
-              const ls = lineStarts[li]!
-              if (ls > i + runLen && ls < closeStart) {
-                codeLines.add(start + li)
-              }
-            }
-            i = closeStart + runLen
-          } else {
-            i += runLen
-          }
         }
       }
     }
