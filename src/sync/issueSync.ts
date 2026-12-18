@@ -8,7 +8,7 @@ import {
   closeUnclosedCodeFence,
   extractAllSyncMeta,
   formatSyncMeta,
-  hasAmbiguousSyncMetaRef,
+  collectAmbiguousSyncMetaIds,
   hasAnySyncMeta,
   normalizeSyncedBody,
   parseSyncMeta,
@@ -86,6 +86,11 @@ export function compareIssues(
 ): IssueComparison[] {
   const comparisons: IssueComparison[] = []
   const allowReverseMeta = options?.allowReverseMeta ?? false
+  const ambiguousTargetIds = collectAmbiguousSyncMetaIds(
+    targetIssues.map(target => target.body),
+    sourcePlatform,
+    'issue',
+  )
 
   for (const sourceIssue of sourceIssues) {
     const targetIssue = findMatchingTargetIssue(
@@ -100,14 +105,7 @@ export function compareIssues(
       const sourceMeta = parseSyncMeta(sourceIssue.body)
       const hasAmbiguousTarget =
         sourceIssue.number !== undefined &&
-        targetIssues.some(target =>
-          hasAmbiguousSyncMetaRef(
-            target.body,
-            sourcePlatform,
-            'issue',
-            sourceIssue.number!,
-          ),
-        )
+        ambiguousTargetIds.has(sourceIssue.number)
       if (
         hasAmbiguousTarget ||
         (sourceMeta?.type === 'issue' &&
@@ -597,6 +595,12 @@ export async function syncIssueComments(
       `Syncing ${nativeComments.length} comments for issue "${sourceIssue.title}" -> target #${targetIssueNumber}`,
     )
 
+    const ambiguousTargetCommentIds = collectAmbiguousSyncMetaIds(
+      existingComments.map(comment => comment.body),
+      sourcePlatform,
+      'comment',
+    )
+
     for (const sourceComment of nativeComments) {
       const formattedComment = CommentFormatter.formatSyncedComment(
         sourceComment,
@@ -630,14 +634,7 @@ export async function syncIssueComments(
       } else {
         if (
           sourceComment.id !== undefined &&
-          existingComments.some(comment =>
-            hasAmbiguousSyncMetaRef(
-              comment.body,
-              sourcePlatform,
-              'comment',
-              sourceComment.id!,
-            ),
-          )
+          ambiguousTargetCommentIds.has(sourceComment.id)
         ) {
           core.debug(
             `Skipping comment #${sourceComment.id} on target issue #${targetIssueNumber} due to ambiguous target sync metadata`,

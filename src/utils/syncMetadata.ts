@@ -372,23 +372,25 @@ export function hasAnySyncMeta(text: string, type?: SyncEntityType): boolean {
 }
 
 /**
- * Returns true if the text contains ambiguous (2+) valid gitsync:meta lines
- * outside code blocks where at least one references the given entity.
+ * Precomputes the set of source IDs referenced by any target body that carries
+ * ambiguous (2+) valid gitsync:meta lines outside markdown code blocks.
  */
-export function hasAmbiguousSyncMetaRef(
-  text: string,
+export function collectAmbiguousSyncMetaIds(
+  bodies: Iterable<string>,
   platform: SyncPlatform | undefined,
   type: SyncEntityType,
-  id: number,
-): boolean {
-  const metas = extractAllSyncMeta(text)
-  if (metas.length <= 1) return false
-  return metas.some(
-    meta =>
-      meta.type === type &&
-      meta.id === id &&
-      (!platform || meta.platform === platform),
-  )
+): Set<number> {
+  const ambiguousIds = new Set<number>()
+  for (const body of bodies) {
+    const metas = extractAllSyncMeta(body)
+    if (metas.length <= 1) continue
+    for (const meta of metas) {
+      if (meta.type === type && (!platform || meta.platform === platform)) {
+        ambiguousIds.add(meta.id)
+      }
+    }
+  }
+  return ambiguousIds
 }
 
 export function hasSyncMeta(text: string, type?: SyncEntityType): boolean {

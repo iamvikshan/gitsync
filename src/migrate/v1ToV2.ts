@@ -431,7 +431,11 @@ async function stampCommentMeta(
     type: 'comment',
     id: sourceCommentId,
   })
-  const migratedBody = `${closeUnclosedCodeFence(comment.body)}\n${marker}`
+  const safeBaseBody =
+    client instanceof GitLabClient
+      ? CommentFormatter.neutralizeGitLabQuickActions(comment.body)
+      : comment.body
+  const migratedBody = `${closeUnclosedCodeFence(safeBaseBody)}\n${marker}`
 
   try {
     if (entityType === 'issue') {
