@@ -351,6 +351,10 @@ export class GitLabClient implements IClient {
     return this.mergeRequest.updatePullRequest(number, pr)
   }
 
+  async updatePullRequestDescription(number: number, description: string) {
+    return this.mergeRequest.updatePullRequestDescription(number, description)
+  }
+
   async closePullRequest(number: number) {
     return this.mergeRequest.closePullRequest(number)
   }

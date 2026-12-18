@@ -2,6 +2,7 @@ import * as core from '@actions/core'
 import { Comment, Issue, PullRequest } from '../../types'
 import { GitHubClient } from '../structures/GitHub'
 import { GitLabClient } from '../structures/GitLab'
+import { CommentFormatter, CommentSyncOptions } from '../utils/commentUtils'
 import {
   closeUnclosedCodeFence,
   formatSyncMeta,
@@ -31,7 +32,7 @@ const LEGACY_ORIGINAL_ISSUE_LINK_REGEX =
 const LEGACY_COMMENT_HEADER_REGEXES = [
   /^\*\*(?:\u{1F4AC} )?Comment by @[^*\n]+ on (GitHub|GitLab)\*\*/u,
   /^\*\*@[^*\n]+\*\* \((GitHub|GitLab)\): /,
-  /^[ \t]*\*Synced from (GitHub|GitLab) on \d{4}-\d{2}-\d{2}\*[ \t]*\r?$/m,
+  /(?:^|\r?\n)[ \t]*---[ \t]*\r?\n[ \t]*\*Synced from (GitHub|GitLab) on \d{4}-\d{2}-\d{2}\*[ \t]*(?:\r?\n[ \t]*)*$/,
 ]
 
 const LEGACY_COMMENT_URL_ID_REGEX = /issuecomment-(\d+)|note_(\d+)/
@@ -41,38 +42,53 @@ function parseLegacyIssueFooter(
 ): { platform: SyncPlatform; id: number; cleanBody: string } | null {
   if (!body) return null
   const masked = maskMarkdownCode(body)
-  let lastMatch: RegExpExecArray | null = null
-  for (const m of masked.matchAll(LEGACY_ISSUE_FOOTER_REGEX)) {
-    lastMatch = m
-  }
-  if (!lastMatch || lastMatch.index === undefined) {
+  const matches = Array.from(masked.matchAll(LEGACY_ISSUE_FOOTER_REGEX))
+  if (matches.length === 0) {
     return null
   }
 
-  const rawFooter = body.slice(
-    lastMatch.index,
-    lastMatch.index + lastMatch[0].length,
-  )
-  const platform = lastMatch[1]!.toLowerCase() as SyncPlatform
-  const linkMatch = rawFooter.match(LEGACY_ORIGINAL_ISSUE_LINK_REGEX)
-  if (!linkMatch) return null
+  let canonicalPlatform: SyncPlatform | null = null
+  let canonicalId: number | null = null
+  for (let i = matches.length - 1; i >= 0; i--) {
+    const m = matches[i]!
+    if (m.index === undefined) continue
+    const rawFooter = body.slice(m.index, m.index + m[0].length)
+    const linkMatch = rawFooter.match(LEGACY_ORIGINAL_ISSUE_LINK_REGEX)
+    if (!linkMatch) continue
+    const idMatch = linkMatch[1]!.match(/\/(?:-\/)?issues\/(\d+)(?:[/?#]|$)/i)
+    if (!idMatch) continue
+    const id = Number.parseInt(idMatch[1]!, 10)
+    if (!Number.isFinite(id)) continue
+    canonicalPlatform = m[1]!.toLowerCase() as SyncPlatform
+    canonicalId = id
+    break
+  }
 
-  const idMatch = linkMatch[1]!.match(/\/(?:-\/)?issues\/(\d+)(?:[/?#]|$)/i)
-  if (!idMatch) return null
+  if (!canonicalPlatform || canonicalId === null) {
+    return null
+  }
 
-  const id = Number.parseInt(idMatch[1]!, 10)
-  if (!Number.isFinite(id)) return null
+  // Strip ALL matched legacy footers (including stacked/ping-pong footers) while
+  // preserving user notes between them via segment splitting.
+  const segments: string[] = []
+  let cursor = 0
+  for (const m of matches) {
+    if (m.index === undefined) continue
+    const seg = body.slice(cursor, m.index).trim()
+    if (seg) segments.push(seg)
+    cursor = m.index + m[0].length
+  }
+  const trailing = body.slice(cursor).trim()
+  if (trailing) segments.push(trailing)
 
-  const before = body.slice(0, lastMatch.index).replace(/(?:\r?\n){1,2}$/, '')
-  const after = body
-    .slice(lastMatch.index + lastMatch[0].length)
-    .replace(/^(?:\r?\n){1,2}/, '')
-  const cleanBody = before && after ? `${before}\n\n${after}` : before || after
-
-  return { platform, id, cleanBody }
+  return {
+    platform: canonicalPlatform,
+    id: canonicalId,
+    cleanBody: segments.join('\n\n'),
+  }
 }
 
-function detectLegacyCommentPlatform(body: string): SyncPlatform | null {
+export function detectLegacyCommentPlatform(body: string): SyncPlatform | null {
   if (!body) return null
   const masked = maskMarkdownCode(body)
   for (const regex of LEGACY_COMMENT_HEADER_REGEXES) {
@@ -84,12 +100,64 @@ function detectLegacyCommentPlatform(body: string): SyncPlatform | null {
   return null
 }
 
+/**
+ * Returns true if an unmarked comment carries a v1 synced-comment header from
+ * `expectedOriginPlatform`, so unpaired ambiguous legacy copies never echo back.
+ */
+export function isLegacyMirroredComment(
+  body: string,
+  expectedOriginPlatform: SyncPlatform,
+): boolean {
+  if (parseSyncMeta(body)) return false
+  return detectLegacyCommentPlatform(body) === expectedOriginPlatform
+}
+
 function extractLegacyCommentId(body: string): number | null {
   const masked = maskMarkdownCode(body)
   const match = masked.match(LEGACY_COMMENT_URL_ID_REGEX)
   if (!match) return null
   const id = Number.parseInt(match[1] || match[2]!, 10)
   return Number.isFinite(id) ? id : null
+}
+
+function normalizeLegacyCommentText(body: string): string {
+  return body
+    .replace(/\r\n/g, '\n')
+    .replace(/[\r\u2028\u2029]/g, '\n')
+    .replace(/^\*\*\u{1F4AC} /u, '**')
+    .trim()
+}
+
+function buildLinkFreeCandidateIndex(
+  originComments: Comment[],
+  originClient: GitHubClient | GitLabClient,
+  entityNumber: number,
+  options: CommentSyncOptions,
+): Map<string, number[]> {
+  const index = new Map<string, number[]>()
+  const noLinkOptions: CommentSyncOptions = {
+    ...options,
+    attribution: {
+      ...options.attribution,
+      includeSourceLink: false,
+    },
+  }
+
+  for (const origin of originComments) {
+    if (origin.id === undefined || !origin.author) continue
+    const formatted = CommentFormatter.formatSyncedComment(
+      { ...origin, id: undefined, sourceUrl: undefined },
+      originClient,
+      entityNumber,
+      noLinkOptions,
+    )
+    const key = normalizeLegacyCommentText(formatted)
+    const list = index.get(key) ?? []
+    list.push(origin.id)
+    index.set(key, list)
+  }
+
+  return index
 }
 
 async function migrateIssueSide(
@@ -129,8 +197,17 @@ async function migrateIssueSide(
       body: legacy.cleanBody,
     }
 
+    const fallbackStamp = `${closeUnclosedCodeFence(legacy.cleanBody)}\n${formatSyncMeta(
+      {
+        platform: expectedOriginPlatform,
+        type: 'issue',
+        id: legacy.id,
+      },
+    )}`
+
+    let migratedBody = fallbackStamp
     try {
-      const migratedBody = await formatV2Body(
+      migratedBody = await formatV2Body(
         originClient,
         legacy.cleanBody,
         originIssue,
@@ -142,6 +219,9 @@ async function migrateIssueSide(
       issue.body = migratedBody
       migrated++
     } catch (error) {
+      // Stamp in memory even on transient failure so this run pairs instead of
+      // creating a duplicate; the next run fetches the unmarked issue and retries.
+      issue.body = migratedBody
       core.warning(
         `Failed to migrate legacy issue #${issue.number}: ${
           error instanceof Error ? error.message : String(error)
@@ -210,7 +290,8 @@ export async function migrateLegacyIssues(params: {
 
 /**
  * Migrate legacy v1 synced target PRs/MRs (unmarked) in place by stamping
- * `gitsync:meta` on unambiguous (title + sourceBranch + targetBranch) matches.
+ * `gitsync:meta` on strict 1-to-1 (title + sourceBranch + targetBranch) matches,
+ * excluding sources already referenced by a marked target PR.
  */
 export async function migrateLegacyPullRequests(
   target: GitHubClient | GitLabClient,
@@ -218,44 +299,84 @@ export async function migrateLegacyPullRequests(
   targetPRs: PullRequest[],
   sourcePlatform: SyncPlatform,
 ): Promise<number> {
-  const unmarkedTargets = targetPRs.filter(
-    pr => pr.number !== undefined && !parseSyncMeta(pr.description),
-  )
+  const alreadyReferencedSourceIds = new Set<number>()
+  const unmarkedTargets: PullRequest[] = []
+
+  for (const targetPR of targetPRs) {
+    const meta = parseSyncMeta(targetPR.description)
+    if (meta) {
+      if (meta.type === 'pr' && meta.platform === sourcePlatform) {
+        alreadyReferencedSourceIds.add(meta.id)
+      }
+      continue
+    }
+    if (targetPR.number !== undefined) {
+      unmarkedTargets.push(targetPR)
+    }
+  }
+
   if (unmarkedTargets.length === 0) {
     return 0
   }
 
-  let migrated = 0
-  for (const targetPR of unmarkedTargets) {
-    const candidates = sourcePRs.filter(
-      src =>
-        src.number !== undefined &&
-        !parseSyncMeta(src.description) &&
-        src.title === targetPR.title &&
-        src.sourceBranch === targetPR.sourceBranch &&
-        src.targetBranch === targetPR.targetBranch,
-    )
-    if (candidates.length !== 1) {
+  const makeKey = (pr: PullRequest) =>
+    `${pr.title}\0${pr.sourceBranch}\0${pr.targetBranch}`
+
+  const sourcesByKey = new Map<string, PullRequest[]>()
+  for (const src of sourcePRs) {
+    if (
+      src.number === undefined ||
+      parseSyncMeta(src.description) ||
+      alreadyReferencedSourceIds.has(src.number)
+    ) {
       continue
     }
+    const key = makeKey(src)
+    const list = sourcesByKey.get(key) ?? []
+    list.push(src)
+    sourcesByKey.set(key, list)
+  }
 
-    const matchedSource = candidates[0]!
+  const targetsByKey = new Map<string, PullRequest[]>()
+  for (const tgt of unmarkedTargets) {
+    const key = makeKey(tgt)
+    const list = targetsByKey.get(key) ?? []
+    list.push(tgt)
+    targetsByKey.set(key, list)
+  }
+
+  const pairsToMigrate: Array<{
+    sourcePR: PullRequest
+    targetPR: PullRequest
+  }> = []
+  for (const [key, targets] of targetsByKey.entries()) {
+    const sources = sourcesByKey.get(key)
+    if (targets.length === 1 && sources?.length === 1) {
+      pairsToMigrate.push({ sourcePR: sources[0]!, targetPR: targets[0]! })
+    }
+  }
+
+  let migrated = 0
+  for (const { sourcePR, targetPR } of pairsToMigrate) {
     const marker = formatSyncMeta({
       platform: sourcePlatform,
       type: 'pr',
-      id: matchedSource.number!,
+      id: sourcePR.number!,
     })
     const safeDesc = closeUnclosedCodeFence(targetPR.description || '')
     const migratedDescription = safeDesc ? `${safeDesc}\n\n${marker}` : marker
 
     try {
-      await target.updatePullRequest(targetPR.number!, {
-        ...targetPR,
-        description: migratedDescription,
-      })
+      await target.updatePullRequestDescription(
+        targetPR.number!,
+        migratedDescription,
+      )
       targetPR.description = migratedDescription
       migrated++
     } catch (error) {
+      // Stamp in memory so this run pairs without creating a duplicate;
+      // next run fetches the unmarked PR and retries persistence.
+      targetPR.description = migratedDescription
       core.warning(
         `Failed to migrate legacy target PR #${targetPR.number}: ${
           error instanceof Error ? error.message : String(error)
@@ -320,6 +441,9 @@ async function stampCommentMeta(
     comment.body = migratedBody
     return true
   } catch (error) {
+    // Stamp in memory so this run does not re-post a duplicate comment;
+    // next run fetches the unmarked comment and retries persistence.
+    comment.body = migratedBody
     core.warning(
       `Failed to migrate legacy comment #${comment.id} on ${entityType} #${entityNumber}: ${
         error instanceof Error ? error.message : String(error)
@@ -332,6 +456,7 @@ async function stampCommentMeta(
 /**
  * Migrate legacy v1 synced comments on BOTH target (prevents duplicates) and
  * source (prevents echo loops back to origin) by stamping `gitsync:meta`.
+ * Supports both URL-linked legacy comments and strict 1-to-1 link-free comments.
  */
 export async function migrateLegacyComments(params: {
   source: GitHubClient | GitLabClient
@@ -343,6 +468,7 @@ export async function migrateLegacyComments(params: {
   targetComments: Comment[]
   sourcePlatform: SyncPlatform
   targetPlatform: SyncPlatform
+  commentSyncOptions?: CommentSyncOptions
 }): Promise<number> {
   const {
     source,
@@ -354,9 +480,22 @@ export async function migrateLegacyComments(params: {
     targetComments,
     sourcePlatform,
     targetPlatform,
+    commentSyncOptions,
   } = params
 
   let migrated = 0
+
+  const alreadyClaimedSourceIds = new Set<number>()
+  for (const comment of targetComments) {
+    const meta = parseSyncMeta(comment.body)
+    if (meta?.type === 'comment' && meta.platform === sourcePlatform) {
+      alreadyClaimedSourceIds.add(meta.id)
+    }
+  }
+
+  let linkFreeSourceIndex: Map<string, number[]> | null = null
+  const linkFreeTargetBuckets = new Map<string, Comment[]>()
+  const urlMigratedTargets: Array<{ comment: Comment; sourceId: number }> = []
 
   for (const comment of targetComments) {
     if (parseSyncMeta(comment.body)) continue
@@ -364,8 +503,18 @@ export async function migrateLegacyComments(params: {
     if (legacyPlatform !== sourcePlatform) continue
 
     const sourceId = extractLegacyCommentId(comment.body)
-    if (sourceId === null) continue
+    if (sourceId !== null) {
+      urlMigratedTargets.push({ comment, sourceId })
+      alreadyClaimedSourceIds.add(sourceId)
+    } else if (commentSyncOptions) {
+      const key = normalizeLegacyCommentText(comment.body)
+      const bucket = linkFreeTargetBuckets.get(key) ?? []
+      bucket.push(comment)
+      linkFreeTargetBuckets.set(key, bucket)
+    }
+  }
 
+  for (const { comment, sourceId } of urlMigratedTargets) {
     if (
       await stampCommentMeta(
         target,
@@ -377,6 +526,36 @@ export async function migrateLegacyComments(params: {
       )
     ) {
       migrated++
+    }
+  }
+
+  if (linkFreeTargetBuckets.size > 0 && commentSyncOptions) {
+    linkFreeSourceIndex = buildLinkFreeCandidateIndex(
+      sourceComments,
+      source,
+      sourceEntityNumber ?? targetEntityNumber,
+      commentSyncOptions,
+    )
+    for (const [key, bucket] of linkFreeTargetBuckets.entries()) {
+      if (bucket.length !== 1) continue
+      const matchingOriginIds = (linkFreeSourceIndex.get(key) ?? []).filter(
+        id => !alreadyClaimedSourceIds.has(id),
+      )
+      if (matchingOriginIds.length !== 1) continue
+      const matchedId = matchingOriginIds[0]!
+      alreadyClaimedSourceIds.add(matchedId)
+      if (
+        await stampCommentMeta(
+          target,
+          entityType,
+          targetEntityNumber,
+          bucket[0]!,
+          sourcePlatform,
+          matchedId,
+        )
+      ) {
+        migrated++
+      }
     }
   }
 

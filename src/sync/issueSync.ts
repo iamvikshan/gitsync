@@ -13,7 +13,11 @@ import {
   SyncPlatform,
   wrapSyncFooter,
 } from '../utils/syncMetadata'
-import { migrateLegacyComments, migrateLegacyIssues } from '../migrate/v1ToV2'
+import {
+  isLegacyMirroredComment,
+  migrateLegacyComments,
+  migrateLegacyIssues,
+} from '../migrate/v1ToV2'
 
 function findMatchingTargetIssue(
   sourceIssue: Issue,
@@ -36,19 +40,30 @@ function findMatchingTargetIssue(
   }
 
   // Reverse metadata match: only allowed when bidirectional issue sync is enabled,
-  // and never selects a target that already carries a gitsync:meta marker.
-  // Platform + ID + unmarked target uniquely identifies the origin issue even after a rename.
+  // never selects a target that already carries a gitsync:meta marker, and requires
+  // title or non-empty normalized body corroboration to block unrelated overwrites.
   const sourceMeta = parseSyncMeta(sourceIssue.body)
   if (
     allowReverseMeta &&
     sourceMeta?.type === 'issue' &&
     (!targetPlatform || sourceMeta.platform === targetPlatform)
   ) {
-    return targetIssues.find(
-      targetIssue =>
-        targetIssue.number === sourceMeta.id &&
-        !parseSyncMeta(targetIssue.body),
-    )
+    const cleanSourceBody = normalizeSyncedBody(sourceIssue.body)
+    return targetIssues.find(targetIssue => {
+      if (
+        targetIssue.number !== sourceMeta.id ||
+        parseSyncMeta(targetIssue.body)
+      ) {
+        return false
+      }
+      if (targetIssue.title === sourceIssue.title) {
+        return true
+      }
+      return (
+        cleanSourceBody.length > 0 &&
+        cleanSourceBody === normalizeSyncedBody(targetIssue.body)
+      )
+    })
   }
 
   return undefined
@@ -74,6 +89,18 @@ export function compareIssues(
     )
 
     if (!targetIssue) {
+      const sourceMeta = parseSyncMeta(sourceIssue.body)
+      if (
+        sourceMeta?.type === 'issue' &&
+        targetPlatform &&
+        sourceMeta.platform === targetPlatform
+      ) {
+        comparisons.push({
+          sourceIssue,
+          action: 'skip',
+        })
+        continue
+      }
       comparisons.push({
         sourceIssue,
         action: 'create',
@@ -379,11 +406,14 @@ export async function syncIssueComments(
       targetComments: existingComments,
       sourcePlatform,
       targetPlatform,
+      commentSyncOptions,
     })
 
     // Filter out comments that were already synced from another platform (prevents echo loops)
     const nativeComments = sourceIssue.comments.filter(
-      comment => !CommentFormatter.isCommentSynced(comment.body),
+      comment =>
+        !CommentFormatter.isCommentSynced(comment.body) &&
+        !isLegacyMirroredComment(comment.body, targetPlatform),
     )
 
     if (nativeComments.length === 0) {

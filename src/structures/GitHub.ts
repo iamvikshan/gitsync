@@ -174,6 +174,13 @@ export class GitHubClient implements IClient {
     return this.pullRequest.updatePullRequest(number, pr)
   }
 
+  async updatePullRequestDescription(
+    number: number,
+    description: string,
+  ): Promise<void> {
+    return this.pullRequest.updatePullRequestDescription(number, description)
+  }
+
   async closePullRequest(number: number): Promise<void> {
     return this.pullRequest.closePullRequest(number)
   }

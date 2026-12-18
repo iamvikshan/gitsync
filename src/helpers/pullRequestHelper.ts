@@ -318,6 +318,33 @@ export class PullRequestHelper {
     }
   }
 
+  async updatePullRequestDescription(
+    number: number,
+    description: string,
+  ): Promise<void> {
+    try {
+      if (this.platform === 'github') {
+        const octokit = this.client as InstanceType<typeof GitHub>
+        await octokit.rest.pulls.update({
+          ...this.repo,
+          pull_number: number,
+          body: description,
+        })
+      } else {
+        const gitlab = this.client as Gitlab
+        const projectId = await this.getProjectId!()
+        await gitlab.MergeRequests.edit(projectId, number, { description })
+      }
+    } catch (error) {
+      throw new Error(
+        `Failed to update PR/MR #${number} description: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+        { cause: error },
+      )
+    }
+  }
+
   private async updateGitHubPullRequest(
     number: number,
     pr: PullRequest,
