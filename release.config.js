@@ -2,47 +2,37 @@ module.exports = {
   branches: ['main'],
   plugins: [
     [
-      'semantic-release-gitmoji',
+      '@semantic-release/commit-analyzer',
       {
-        releaseRules: {
-          patch: {
-            include: [':bug:', ':ambulance:', ':lock:', ':adhesive_bandage:'],
-          },
-          minor: {
-            include: [
-              ':sparkles:',
-              ':rocket:',
-              ':boom:',
-              ':lipstick:',
-              ':zap:',
-            ],
-          },
-          major: {
-            include: [':boom:', ':warning:'],
-          },
-        },
+        preset: 'conventionalcommits',
       },
     ],
-
-    '@semantic-release/commit-analyzer',
 
     [
       '@semantic-release/release-notes-generator',
       {
         preset: 'conventionalcommits',
-        writerOpts: {
+        presetConfig: {
           types: [
-            { type: 'feat', section: '✨ Features' },
-            { type: 'fix', section: '🐛 Bug Fixes' },
-            { type: 'perf', section: '⚡ Performance Improvements' },
-            { type: 'revert', section: '⏪ Reverts' },
-            { type: 'docs', section: '📚 Documentation' },
-            { type: 'style', section: '💄 Styles' },
-            { type: 'chore', section: '🔧 Miscellaneous' },
-            { type: 'refactor', section: '♻️ Code Refactoring' },
-            { type: 'test', section: '✓ Tests' },
-            { type: 'build', section: '👷 Build System' },
-            { type: 'ci', section: '🔄 CI/CD' },
+            { type: 'feat', section: 'Features', effect: 'bump' },
+            { type: 'fix', section: 'Bug Fixes', effect: 'bump' },
+            {
+              type: 'perf',
+              section: 'Performance Improvements',
+              effect: 'bump',
+            },
+            { type: 'revert', section: 'Reverts', effect: 'bump' },
+            { type: 'docs', section: 'Documentation', effect: 'changelog' },
+            {
+              type: 'refactor',
+              section: 'Code Refactoring',
+              effect: 'changelog',
+            },
+            { type: 'test', section: 'Tests', effect: 'changelog' },
+            { type: 'build', section: 'Build System', effect: 'changelog' },
+            { type: 'ci', section: 'CI/CD', effect: 'changelog' },
+            { type: 'chore', section: 'Miscellaneous', effect: 'hidden' },
+            { type: 'style', section: 'Styles', effect: 'hidden' },
           ],
         },
       },
@@ -52,7 +42,7 @@ module.exports = {
       '@semantic-release/changelog',
       {
         changelogTitle:
-          '# 📦 Changelog\n\nAll notable changes to this project will be documented in this file.\n',
+          '# Changelog\n\nAll notable changes to this project will be documented in this file.\n',
       },
     ],
 
@@ -60,8 +50,8 @@ module.exports = {
       '@semantic-release/github',
       {
         successComment:
-          "🎉 This ${issue.pull_request ? 'PR is included' : 'issue has been resolved'} in version ${nextRelease.version} and published to GitHub Marketplace",
-        failTitle: '❌ The release failed',
+          "This ${issue.pull_request ? 'PR is included' : 'issue has been resolved'} in version ${nextRelease.version} and published to GitHub Marketplace",
+        failTitle: 'The release failed',
         failComment:
           'The release from branch ${branch.name} failed to publish.',
         labels: ['released'],
@@ -80,6 +70,8 @@ module.exports = {
           "sed -i 's|iamvikshan/gitsync@v[0-9]\\+\\.[0-9]\\+\\.[0-9]\\+|iamvikshan/gitsync@v${nextRelease.version}|g' docs/CONFIGURATION.md",
           "sed -i 's|iamvikshan/gitsync@v[0-9]\\+\\.[0-9]\\+\\.[0-9]\\+|iamvikshan/gitsync@v${nextRelease.version}|g' docs/README.md",
           "sed -i 's|iamvikshan/gitsync@v[0-9]\\+\\.[0-9]\\+\\.[0-9]\\+|iamvikshan/gitsync@v${nextRelease.version}|g' docs/SDK.md",
+          // Update workflow version reference
+          "sed -i 's|iamvikshan/gitsync@v[0-9]\\+\\.[0-9]\\+\\.[0-9]\\+|iamvikshan/gitsync@v${nextRelease.version}|g' .github/workflows/sync.yml",
           // Update action version references in documentation
           "sed -i 's|\\*\\*Action Version:\\*\\* v[0-9]\\+\\.[0-9]\\+\\.[0-9]\\+|**Action Version:** v${nextRelease.version}|g' docs/TROUBLESHOOTING.md",
           // Update package.json version
@@ -100,6 +92,7 @@ module.exports = {
           'docs/CONFIGURATION.md',
           'docs/README.md',
           'docs/SDK.md',
+          '.github/workflows/sync.yml',
         ],
         message:
           'chore(release): ${nextRelease.version} [skip ci]\n\n${nextRelease.notes}',
