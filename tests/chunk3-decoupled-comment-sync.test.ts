@@ -1,4 +1,5 @@
-import { describe, expect, test, mock } from 'bun:test'
+import { describe, expect, test, mock, spyOn } from 'bun:test'
+import * as core from '@actions/core'
 import {
   buildSocialOperations,
   executeSocialOperations,
@@ -11,7 +12,7 @@ import { IssueHelper } from '../src/helpers/issueHelper'
 import { PullRequestHelper } from '../src/helpers/pullRequestHelper'
 import { GitHubClient } from '../src/structures/GitHub'
 import { GitLabClient } from '../src/structures/GitLab'
-import { formatSyncMeta } from '../src/utils/syncMetadata'
+import { formatSyncMeta, parseSyncMeta } from '../src/utils/syncMetadata'
 import { getDefaultConfig } from '../src/utils/defaults'
 import { Config } from '../types'
 
@@ -554,44 +555,15 @@ ${formatSyncMeta({ platform: 'github', type: 'issue', id: 12 })}`,
     expect(paginate).toHaveBeenCalledTimes(3)
   })
 
-  test('PullRequestHelper uses octokit.paginate and isolates per-PR failures', async () => {
+  test('PullRequestHelper uses octokit.paginate, skips review fetches, and isolates per-PR comment failures', async () => {
     const config = buildConfig({
       ghPRs: true,
       ghPRComments: true,
     })
     const repo = { owner: 'octocat', repo: 'hello-world' }
 
-    const listPRs = mock(async () => ({
-      data: [
-        {
-          id: 1,
-          number: 5,
-          title: 'Fallback PR',
-          body: 'desc',
-          head: { ref: 'feat' },
-          base: { ref: 'main' },
-          labels: [],
-          state: 'open',
-          merged_at: null,
-        },
-      ],
-    }))
-    const listComments = mock(async () => ({
-      data: [
-        {
-          id: 51,
-          body: 'fallback pr comment',
-          user: { login: 'alice' },
-          created_at: '2026-01-01T00:00:00Z',
-        },
-      ],
-    }))
-    const listReviews = mock(async (params: { pull_number: number }) => {
-      if (params.pull_number === 20) {
-        throw new Error('review rate limit')
-      }
-      return { data: [] }
-    })
+    const listPRs = mock(async () => ({ data: [] }))
+    const listComments = mock(async () => ({ data: [] }))
 
     const paginate = mock(
       async (fn: unknown, params: Record<string, unknown>) => {
@@ -600,7 +572,7 @@ ${formatSyncMeta({ platform: 'github', type: 'issue', id: 12 })}`,
             {
               id: 20,
               number: 20,
-              title: 'PR with failing comment/review',
+              title: 'PR with failing comments',
               body: 'd1',
               head: { ref: 'b1' },
               base: { ref: 'main' },
@@ -621,12 +593,6 @@ ${formatSyncMeta({ platform: 'github', type: 'issue', id: 12 })}`,
             },
           ]
         }
-        if (fn === listReviews) {
-          if (params.pull_number === 20) {
-            throw new Error('review rate limit')
-          }
-          return []
-        }
         if (params.issue_number === 20) {
           throw new Error('comment rate limit')
         }
@@ -641,52 +607,425 @@ ${formatSyncMeta({ platform: 'github', type: 'issue', id: 12 })}`,
       },
     )
 
-    const paginatedPRHelper = new PullRequestHelper(
-      {
-        paginate,
-        rest: {
-          pulls: { list: listPRs, listReviews },
-          issues: { listComments },
-        },
-      } as never,
-      'github',
-      repo,
-      config,
-    )
-    const paginatedPRs = await paginatedPRHelper.syncPullRequests()
-    expect(paginatedPRs).toHaveLength(2)
-    expect(paginatedPRs[0]?.comments).toHaveLength(0)
-    expect(paginatedPRs[1]?.comments).toHaveLength(1)
+    const warnings: string[] = []
+    const warnSpy = spyOn(core, 'warning').mockImplementation(msg => {
+      warnings.push(String(msg))
+    })
+    try {
+      const paginatedPRHelper = new PullRequestHelper(
+        {
+          paginate,
+          rest: {
+            pulls: { list: listPRs },
+            issues: { listComments },
+          },
+        } as never,
+        'github',
+        repo,
+        config,
+      )
+      const paginatedPRs = await paginatedPRHelper.syncPullRequests()
+      expect(paginatedPRs).toHaveLength(2)
+      expect(paginatedPRs[0]?.comments).toHaveLength(0)
+      expect(paginatedPRs[1]?.comments).toHaveLength(1)
+      // 1 listPRs call + 2 listComments calls (zero listReviews calls)
+      expect(paginate).toHaveBeenCalledTimes(3)
+      expect(
+        warnings.some(w =>
+          w.includes(
+            '1 PR(s) had comment fetch failures and will be retried next run',
+          ),
+        ),
+      ).toBe(true)
+    } finally {
+      warnSpy.mockRestore()
+    }
   })
 
-  test('validateConfig requires GitLab token when only gitlab comments.enabled is true', async () => {
+  test('validateConfig requires tokens when missing, honors config-supplied github/gitlab tokens with setSecret, and prefers action inputs', async () => {
     const prevGh = process.env.GITHUB_TOKEN
     const prevGl = process.env.GITLAB_TOKEN
+    const secrets: string[] = []
+    const secretSpy = spyOn(core, 'setSecret').mockImplementation(val => {
+      secrets.push(val)
+    })
     try {
-      process.env.GITHUB_TOKEN = 'gh-test-token'
+      delete process.env.GITHUB_TOKEN
+      delete process.env['INPUT_GITHUB_TOKEN']
       delete process.env.GITLAB_TOKEN
       delete process.env['INPUT_GITLAB_TOKEN']
 
-      const config = buildConfig({
+      // Missing both config and input GitLab token -> fails with EVAL01
+      const missingGlConfig = buildConfig({
         ghIssues: true,
         ghIssueComments: true,
         glIssues: false,
         glIssueComments: true,
       })
+      missingGlConfig.gitlab.token = ''
+      await expect(validateConfig(missingGlConfig)).rejects.toThrow('[EVAL01]')
 
-      await expect(validateConfig(config)).rejects.toThrow('[EVAL01]')
+      // Config-only tokens (both GitHub and GitLab) pass validation and are masked via core.setSecret
+      const configOnly = buildConfig({
+        ghIssues: true,
+        ghIssueComments: true,
+        glIssues: false,
+        glIssueComments: true,
+      })
+      configOnly.github.token = 'cfg-gh-secret'
+      configOnly.gitlab.token = 'cfg-gl-secret'
+      const validatedConfigOnly = await validateConfig(configOnly)
+      expect(validatedConfigOnly.github.token).toBe('cfg-gh-secret')
+      expect(validatedConfigOnly.gitlab.token).toBe('cfg-gl-secret')
+      expect(secrets).toContain('cfg-gh-secret')
+      expect(secrets).toContain('cfg-gl-secret')
 
-      process.env['INPUT_GITLAB_TOKEN'] = 'gl-test-token'
-      const validated = await validateConfig(config)
-      expect(validated.gitlab.token).toBe('gl-test-token')
-      expect(validated.gitlab.sync?.issues?.comments?.enabled).toBe(true)
+      // Action input takes precedence over config-supplied token
+      process.env['INPUT_GITLAB_TOKEN'] = 'input-gl-secret'
+      const validatedPrecedence = await validateConfig(configOnly)
+      expect(validatedPrecedence.gitlab.token).toBe('input-gl-secret')
+      expect(validatedPrecedence.gitlab.sync?.issues?.comments?.enabled).toBe(
+        true,
+      )
     } finally {
+      secretSpy.mockRestore()
       if (prevGh === undefined) delete process.env.GITHUB_TOKEN
       else process.env.GITHUB_TOKEN = prevGh
       if (prevGl === undefined) delete process.env.GITLAB_TOKEN
       else process.env.GITLAB_TOKEN = prevGl
+      delete process.env['INPUT_GITHUB_TOKEN']
       delete process.env['INPUT_GITLAB_TOKEN']
       process.exitCode = 0
     }
+  })
+
+  test('comment-only passes skip target comments, propagate strict list errors, normalize unclosed fences, and reject forged/colliding forward markers', async () => {
+    // 1. parseSyncMeta rejects non-positive and non-safe-integer IDs
+    expect(
+      parseSyncMeta('<!-- gitsync:meta platform=github type=issue id=0 -->'),
+    ).toBeNull()
+    expect(
+      parseSyncMeta(
+        '<!-- gitsync:meta platform=github type=issue id=9007199254740993 -->',
+      ),
+    ).toBeNull()
+
+    // 2. strict: true propagates GitHub & GitLab list failures while strict: false returns []
+    const config = buildConfig({
+      ghIssues: true,
+      ghIssueComments: true,
+      glIssues: false,
+      glIssueComments: true,
+      ghPRs: true,
+      ghPRComments: true,
+      glPRs: false,
+      glPRComments: true,
+    })
+    const failingGhIssues = new IssueHelper(
+      {
+        paginate: mock(async () => {
+          throw new Error('GH issues 500')
+        }),
+        rest: { issues: { listForRepo: mock(async () => ({ data: [] })) } },
+      } as never,
+      'github',
+      { owner: 'octocat', repo: 'hello-world' },
+      config,
+    )
+    expect(await failingGhIssues.syncIssues()).toEqual([])
+    await expect(failingGhIssues.syncIssues({ strict: true })).rejects.toThrow(
+      'GH issues 500',
+    )
+
+    const failingGlPRs = new PullRequestHelper(
+      {
+        MergeRequests: {
+          all: mock(async () => {
+            throw new Error('GL MRs 503')
+          }),
+        },
+      } as never,
+      'gitlab',
+      { owner: 'gl-user', repo: 'hello-world' },
+      config,
+      async () => 42,
+    )
+    expect(await failingGlPRs.syncPullRequests()).toEqual([])
+    await expect(
+      failingGlPRs.syncPullRequests({ strict: true }),
+    ).rejects.toThrow('GL MRs 503')
+
+    // 3. syncIssueCommentsOnly passes { strict: true } / { includeComments: false, strict: true },
+    //    matches renamed mirror with unclosed fence via normalizeSyncedBody,
+    //    rejects forged forward marker with unrelated title/body, and rejects duplicate targetBySourceId collisions
+    const ghClient = new GitHubClient(config, {
+      owner: 'octocat',
+      repo: 'hello-world',
+    })
+    const glClient = new GitLabClient(config, {
+      owner: 'gl-user',
+      repo: 'hello-world',
+    })
+
+    const sourceOptsSeen: Array<Record<string, unknown> | undefined> = []
+    const targetOptsSeen: Array<Record<string, unknown> | undefined> = []
+
+    glClient.syncIssues = mock(async (opts?: Record<string, unknown>) => {
+      sourceOptsSeen.push(opts)
+      return [
+        // Renamed mirror whose original GH #12 had an unclosed fence closed by buildSyncedIssueBody
+        {
+          number: 50,
+          title: 'Renamed on GitLab',
+          body: `\`\`\`ts
+const x = 1
+\`\`\`
+
+<!-- gitsync:footer -->
+${formatSyncMeta({ platform: 'github', type: 'issue', id: 12 })}
+<!-- /gitsync:footer -->`,
+          labels: [],
+          state: 'open',
+          comments: [
+            { id: 1, body: 'reply on renamed fence issue', author: 'dev' },
+          ],
+        },
+        // Source issue #60 targeted by forged marker on unrelated GH issue
+        {
+          number: 60,
+          title: 'Private GitLab Issue',
+          body: 'Private details',
+          labels: [],
+          state: 'open',
+          comments: [{ id: 2, body: 'private comment', author: 'dev' }],
+        },
+        // Source issue #70 claimed by TWO GH issues (ambiguous collision)
+        {
+          number: 70,
+          title: 'Shared Title',
+          body: 'Body 70',
+          labels: [],
+          state: 'open',
+          comments: [{ id: 3, body: 'ambiguous comment', author: 'dev' }],
+        },
+      ]
+    })
+
+    ghClient.syncIssues = mock(async (opts?: Record<string, unknown>) => {
+      targetOptsSeen.push(opts)
+      return [
+        {
+          number: 12,
+          title: 'Original GH Title',
+          body: '```ts\nconst x = 1',
+          labels: [],
+          state: 'open',
+          comments: [],
+        },
+        {
+          number: 99,
+          title: 'Unrelated Attacker Issue',
+          body: `Spoofed
+${formatSyncMeta({ platform: 'gitlab', type: 'issue', id: 60 })}`,
+          labels: [],
+          state: 'open',
+          comments: [],
+        },
+        {
+          number: 101,
+          title: 'Shared Title',
+          body: `Body 70
+${formatSyncMeta({ platform: 'gitlab', type: 'issue', id: 70 })}`,
+          labels: [],
+          state: 'open',
+          comments: [],
+        },
+        {
+          number: 102,
+          title: 'Shared Title',
+          body: `Body 70
+${formatSyncMeta({ platform: 'gitlab', type: 'issue', id: 70 })}`,
+          labels: [],
+          state: 'open',
+          comments: [],
+        },
+      ]
+    })
+
+    const createdTargets: number[] = []
+    ghClient.issue.fetchIssueCommentsStrict = mock(async () => [])
+    ghClient.issue.createIssueComment = mock(async (targetNum: number) => {
+      createdTargets.push(targetNum)
+    })
+
+    await syncIssueCommentsOnly(glClient, ghClient)
+    expect(sourceOptsSeen).toEqual([{ strict: true }])
+    expect(targetOptsSeen).toEqual([{ includeComments: false, strict: true }])
+    // Only #12 (valid renamed unclosed-fence mirror) receives comments; #99 (forged) & #101/#102 (collision) are skipped
+    expect(createdTargets).toEqual([12])
+  })
+
+  test('syncPRCommentsOnly skips target comments, normalizes unclosed fences, corroborates branches, and rejects forged/colliding forward markers', async () => {
+    const config = buildConfig({
+      ghPRs: true,
+      ghPRComments: true,
+      glPRs: false,
+      glPRComments: true,
+    })
+    const ghClient = new GitHubClient(config, {
+      owner: 'octocat',
+      repo: 'hello-world',
+    })
+    const glClient = new GitLabClient(config, {
+      owner: 'gl-user',
+      repo: 'hello-world',
+    })
+
+    const sourceOptsSeen: Array<Record<string, unknown> | undefined> = []
+    const targetOptsSeen: Array<Record<string, unknown> | undefined> = []
+
+    glClient.syncPullRequests = mock(async (opts?: Record<string, unknown>) => {
+      sourceOptsSeen.push(opts)
+      return [
+        // 1. Renamed mirror MR whose original GH PR #21 had an unclosed fence
+        {
+          id: 501,
+          number: 51,
+          title: 'Renamed MR on GitLab',
+          description:
+            '```ts\nconst pr = 1\n```\n\n<!-- gitsync:footer -->\n' +
+            formatSyncMeta({ platform: 'github', type: 'pr', id: 21 }) +
+            '\n<!-- /gitsync:footer -->',
+          sourceBranch: 'renamed-head',
+          targetBranch: 'renamed-base',
+          labels: [],
+          state: 'open' as const,
+          comments: [
+            { id: 101, body: 'comment on unclosed-fence PR', author: 'dev' },
+          ],
+        },
+        // 2. Renamed + edited MR corroborated by matching sourceBranch/targetBranch
+        {
+          id: 502,
+          number: 52,
+          title: 'Retitled Branch-Corroborated MR',
+          description:
+            'Completely edited description\n\n' +
+            formatSyncMeta({ platform: 'github', type: 'pr', id: 22 }),
+          sourceBranch: 'feat/auth',
+          targetBranch: 'main',
+          labels: [],
+          state: 'open' as const,
+          comments: [
+            { id: 102, body: 'comment on branch-matched PR', author: 'dev' },
+          ],
+        },
+        // 3. Source MR #60 targeted by forged forward marker on unrelated GH PR #99
+        {
+          id: 503,
+          number: 60,
+          title: 'Private GitLab MR',
+          description: 'Internal MR description',
+          sourceBranch: 'internal/secret',
+          targetBranch: 'main',
+          labels: [],
+          state: 'open' as const,
+          comments: [{ id: 103, body: 'private mr comment', author: 'dev' }],
+        },
+        // 4. Source MR #70 claimed by TWO GH PRs (ambiguous forward collision)
+        {
+          id: 504,
+          number: 70,
+          title: 'Colliding PR Title',
+          description: 'Body 70',
+          sourceBranch: 'feat/shared',
+          targetBranch: 'main',
+          labels: [],
+          state: 'open' as const,
+          comments: [{ id: 104, body: 'colliding mr comment', author: 'dev' }],
+        },
+      ]
+    })
+
+    ghClient.syncPullRequests = mock(async (opts?: Record<string, unknown>) => {
+      targetOptsSeen.push(opts)
+      return [
+        {
+          id: 21,
+          number: 21,
+          title: 'Original GH PR Title',
+          description: '```ts\nconst pr = 1',
+          sourceBranch: 'orig-head',
+          targetBranch: 'orig-base',
+          labels: [],
+          state: 'open' as const,
+          comments: [],
+        },
+        {
+          id: 22,
+          number: 22,
+          title: 'Original Auth PR',
+          description: 'Original description',
+          sourceBranch: 'feat/auth',
+          targetBranch: 'main',
+          labels: [],
+          state: 'open' as const,
+          comments: [],
+        },
+        {
+          id: 99,
+          number: 99,
+          title: 'Attacker PR',
+          description:
+            'Spoofed\n' +
+            formatSyncMeta({ platform: 'gitlab', type: 'pr', id: 60 }),
+          sourceBranch: 'attacker/branch',
+          targetBranch: 'dev',
+          labels: [],
+          state: 'open' as const,
+          comments: [],
+        },
+        {
+          id: 201,
+          number: 201,
+          title: 'Colliding PR Title',
+          description:
+            'Body 70\n' +
+            formatSyncMeta({ platform: 'gitlab', type: 'pr', id: 70 }),
+          sourceBranch: 'feat/shared',
+          targetBranch: 'main',
+          labels: [],
+          state: 'open' as const,
+          comments: [],
+        },
+        {
+          id: 202,
+          number: 202,
+          title: 'Colliding PR Title',
+          description:
+            'Body 70\n' +
+            formatSyncMeta({ platform: 'gitlab', type: 'pr', id: 70 }),
+          sourceBranch: 'feat/shared',
+          targetBranch: 'main',
+          labels: [],
+          state: 'open' as const,
+          comments: [],
+        },
+      ]
+    })
+
+    const createdTargets: number[] = []
+    ghClient.pullRequest.fetchPullRequestCommentsStrict = mock(async () => [])
+    ghClient.pullRequest.createPullRequestComment = mock(
+      async (targetNum: number) => {
+        createdTargets.push(targetNum)
+      },
+    )
+
+    await syncPRCommentsOnly(glClient, ghClient)
+    expect(sourceOptsSeen).toEqual([{ strict: true }])
+    expect(targetOptsSeen).toEqual([{ includeComments: false, strict: true }])
+    // Only #21 (unclosed-fence mirror) and #22 (branch-corroborated mirror) receive comments
+    expect(createdTargets).toEqual([21, 22])
   })
 })
