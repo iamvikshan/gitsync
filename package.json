@@ -1,6 +1,6 @@
 {
   "name": "@iamvikshan/git-sync",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Synchronize GitHub repository with GitLab including branches, PRs, and issues",
   "keywords": [
     "actions",

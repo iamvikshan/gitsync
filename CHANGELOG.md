@@ -3,6 +3,12 @@
 All notable changes to this project will be documented in this file.
 
 
+## [2.0.1](https://github.com/iamvikshan/gitsync/compare/v2.0.0...v2.0.1) (2026-12-18)
+
+### Bug Fixes
+
+* **deps:** update dependency @gitbeaker/rest to v44 ([#94](https://github.com/iamvikshan/gitsync/issues/94)) ([a1139e0](https://github.com/iamvikshan/gitsync/commit/a1139e02f3398c05f31d48b511b98f059ecb816d))
+
 ## [2.0.0](https://github.com/iamvikshan/gitsync/compare/v1.1.4...v2.0.0) (2026-12-18)
 
 ### ⚠ BREAKING CHANGES

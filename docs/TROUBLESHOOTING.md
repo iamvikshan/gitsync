@@ -33,7 +33,7 @@ reasons.
 
 3. **Update your workflow:**
    ```yaml
-   - uses: iamvikshan/gitsync@v2.0.0
+   - uses: iamvikshan/gitsync@v2.0.1
      with:
        GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
        GH_TOKEN: ${{ secrets.GH_TOKEN }}
@@ -575,7 +575,7 @@ curl -H "Authorization: token YOUR_GITHUB_TOKEN" \
 Include this information:
 
 ````markdown
-**Action Version:** v2.0.0
+**Action Version:** v2.0.1
 
 **Configuration:**
 
