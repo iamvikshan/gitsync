@@ -1746,7 +1746,7 @@ describe('PR #109 hardening: reverse-meta security, strict comment fetches, pagi
       sourcePlatform: 'github',
       targetPlatform: 'gitlab',
     })
-    expect(migratedComments).toBe(2)
+    expect(migratedComments.migratedCount).toBe(2)
     expect(updateGlComment).toHaveBeenCalledTimes(1)
     expect(updateGhComment).toHaveBeenCalledTimes(1)
     expect(CommentFormatter.isCommentSynced(sourceComments[0]!.body)).toBe(true)
@@ -1997,7 +1997,7 @@ Middle user note
       targetPlatform: 'gitlab',
       commentSyncOptions: commentOptions,
     })
-    expect(migratedLinkFree).toBe(1)
+    expect(migratedLinkFree.migratedCount).toBe(1)
     expect(updatedTargetIds).toEqual([200])
     expect(parseSyncMeta(glTargetComments[0]!.body)?.id).toBe(10)
     expect(parseSyncMeta(glTargetComments[1]!.body)).toBeNull()

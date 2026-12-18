@@ -627,7 +627,7 @@ export async function syncIssueComments(
       ? []
       : await getExistingTargetComments(target, targetIssueNumber)
 
-    await migrateLegacyComments({
+    const migrationResult = await migrateLegacyComments({
       source,
       target,
       entityType: 'issue',
@@ -641,11 +641,20 @@ export async function syncIssueComments(
       reverseCommentSyncOptions,
     })
 
-    // Filter out comments that were already synced from another platform (prevents echo loops)
+    if (migrationResult.skipSync) {
+      core.warning(
+        `Skipping comment sync for issue #${targetIssueNumber} due to ambiguous legacy comment without stable ID`,
+      )
+      return
+    }
+
+    // Filter out comments that were already synced from another platform or quarantined (prevents echo loops)
     const nativeComments = sourceIssue.comments.filter(
       comment =>
         !CommentFormatter.isCommentSynced(comment.body) &&
-        !isLegacyMirroredComment(comment.body, targetPlatform),
+        !isLegacyMirroredComment(comment.body, targetPlatform) &&
+        (comment.id === undefined ||
+          !migrationResult.quarantinedSourceIds.has(comment.id)),
     )
 
     if (nativeComments.length === 0) {
