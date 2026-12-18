@@ -1,4 +1,5 @@
 import { describe, expect, test, mock } from 'bun:test'
+import { mapWithConcurrency } from '../src/utils/concurrency'
 import {
   closeUnclosedCodeFence,
   formatSyncMeta,
@@ -2106,5 +2107,115 @@ Middle user note
     await expect(syncPullRequests(ghClient, glClient)).rejects.toThrow(
       '500 GitHub API outage',
     )
+  })
+
+  test('preserves list context across nested blockquotes, preserves 4-space indentation in v1 migration, and hardens mapWithConcurrency', async () => {
+    // 1. Mixed list -> nested blockquote -> unclosed fence stays inside list item
+    const mixedListQuoteFence = '- item\n  > quoted text\n  ```\n  code'
+    const closedMixed = closeUnclosedCodeFence(mixedListQuoteFence)
+    expect(closedMixed).toBe('- item\n  > quoted text\n  ```\n  code\n  ```')
+    const mixedWithMeta = `${closedMixed}\n\n${formatSyncMeta({ platform: 'github', type: 'issue', id: 77 })}`
+    expect(parseSyncMeta(mixedWithMeta)).toEqual({
+      platform: 'github',
+      type: 'issue',
+      id: 77,
+    })
+
+    // 2. parseLegacyIssueFooter preserves 4-space code indentation on opening & intermediate segments + Unicode terminators
+    const config = buildConfig({ ghIssues: true, glIssues: false })
+    const ghClient = new GitHubClient(config, {
+      owner: 'octocat',
+      repo: 'hello-world',
+    })
+    const glClient = new GitLabClient(config, {
+      owner: 'gl-user',
+      repo: 'hello-world',
+    })
+    let savedBody = ''
+    glClient.updateIssue = mock(async (_n: number, issue: Issue) => {
+      savedBody = issue.body
+    })
+    const indentedLegacyTarget: Issue[] = [
+      {
+        number: 55,
+        title: 'Indented code issue',
+        body: [
+          '    const opening = 1',
+          '    const second = 2',
+          '',
+          '---\r**Synced from GitLab**\r- **Original Issue**: [x](https://gitlab.com/gl-user/hello-world/-/issues/1)',
+          '',
+          '    const middleNote = 3',
+          '',
+          '---\u2028**Synced from GitHub**\u2029- **Original Issue**: [y](https://github.com/octocat/hello-world/issues/12)',
+        ].join('\n'),
+        labels: [],
+        state: 'open',
+      },
+    ]
+    const migratedIndented = await migrateLegacyIssues({
+      source: ghClient,
+      target: glClient,
+      sourceIssues: [
+        {
+          number: 12,
+          title: 'Indented code issue',
+          body: '    const opening = 1\n    const second = 2',
+          labels: [],
+          state: 'open',
+        },
+      ],
+      targetIssues: indentedLegacyTarget,
+      sourcePlatform: 'github',
+      targetPlatform: 'gitlab',
+      allowReverseMeta: false,
+      formatV2Body: async (_client, cleanBody, originIssue) =>
+        `${cleanBody}\n\n${await prepareSourceLink(ghClient, originIssue)}`,
+    })
+    expect(migratedIndented).toBe(1)
+    expect(
+      savedBody.startsWith('    const opening = 1\n    const second = 2'),
+    ).toBe(true)
+    expect(savedBody).toContain(
+      '\n\n    const middleNote = 3\n\n<!-- gitsync:footer -->',
+    )
+    expect(parseSyncMeta(savedBody)).toEqual({
+      platform: 'github',
+      type: 'issue',
+      id: 12,
+    })
+
+    // 3. mapWithConcurrency edge cases: NaN, <=0, Infinity, fractional, empty, and abort-on-error
+    await expect(
+      mapWithConcurrency([1], Number.NaN, async x => x),
+    ).rejects.toThrow(RangeError)
+    expect(await mapWithConcurrency([], 3, async x => x)).toEqual([])
+    expect(await mapWithConcurrency([1, 2, 3], 0, async x => x * 2)).toEqual([
+      2, 4, 6,
+    ])
+    expect(await mapWithConcurrency([1, 2, 3], -5, async x => x * 2)).toEqual([
+      2, 4, 6,
+    ])
+    expect(
+      await mapWithConcurrency([1, 2, 3], Infinity, async x => x * 2),
+    ).toEqual([2, 4, 6])
+    expect(await mapWithConcurrency([1, 2, 3], 1.9, async x => x * 2)).toEqual([
+      2, 4, 6,
+    ])
+
+    const started: number[] = []
+    await expect(
+      mapWithConcurrency([1, 2, 3, 4, 5], 2, async n => {
+        started.push(n)
+        if (n === 1) {
+          throw new Error('boom')
+        }
+        await new Promise(resolve => setTimeout(resolve, 15))
+        return n
+      }),
+    ).rejects.toThrow('boom')
+    // Wait briefly to confirm sibling worker did not pull remaining queued items after abort
+    await new Promise(resolve => setTimeout(resolve, 25))
+    expect(started).toEqual([1, 2])
   })
 })

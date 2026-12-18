@@ -8,6 +8,8 @@ import {
   formatSyncMeta,
   maskMarkdownCode,
   parseSyncMeta,
+  stripLeadingNewlines,
+  stripTrailingNewlines,
   SyncPlatform,
 } from '../utils/syncMetadata'
 
@@ -24,7 +26,7 @@ import {
  */
 
 const LEGACY_ISSUE_FOOTER_REGEX =
-  /^[ \t]*---[ \t]*(?:\r?\n)+\*\*(?:[^\r\n]*\s)?Synced from (GitHub|GitLab)\*\*(?=(?:\r?\n)+(?:-\s+\*\*(?:Original Issue|Repository|Platform)\*\*:|>\s*(?:\u{1F4AC}\s*)?\*\*Note\*\*:))(?:(?:\r?\n)+-\s+\*\*(?:Original Issue|Repository|Platform)\*\*:[^\r\n]*){0,3}(?:(?:\r?\n)+>\s*(?:\u{1F4AC}\s*)?\*\*Note\*\*:[^\r\n]*)?/gimu
+  /^[ \t]*---[ \t]*(?:\r\n|[\r\n\u2028\u2029])+\*\*(?:[^\r\n\u2028\u2029]*[ \t])?Synced from (GitHub|GitLab)\*\*(?=(?:\r\n|[\r\n\u2028\u2029])+(?:-[ \t]+\*\*(?:Original Issue|Repository|Platform)\*\*:|>[ \t]*(?:\u{1F4AC}[ \t]*)?\*\*Note\*\*:))(?:(?:\r\n|[\r\n\u2028\u2029])+-[ \t]+\*\*(?:Original Issue|Repository|Platform)\*\*:[^\r\n\u2028\u2029]*){0,3}(?:(?:\r\n|[\r\n\u2028\u2029])+>[ \t]*(?:\u{1F4AC}[ \t]*)?\*\*Note\*\*:[^\r\n\u2028\u2029]*)?/gimu
 
 const LEGACY_ORIGINAL_ISSUE_LINK_REGEX =
   /-\s+\*\*Original Issue\*\*:\s*\[[^\]]*\]\(([^)]+)\)/i
@@ -69,17 +71,24 @@ function parseLegacyIssueFooter(
   }
 
   // Strip ALL matched legacy footers (including stacked/ping-pong footers) while
-  // preserving user notes between them via segment splitting.
+  // preserving leading code indentation and user notes between them.
+  const hasNonSeparatorContent = (value: string) =>
+    /[^ \t\r\n\u2028\u2029]/.test(value)
   const segments: string[] = []
   let cursor = 0
   for (const m of matches) {
     if (m.index === undefined) continue
-    const seg = body.slice(cursor, m.index).trim()
-    if (seg) segments.push(seg)
+    const raw = body.slice(cursor, m.index)
+    const seg =
+      cursor === 0
+        ? stripTrailingNewlines(raw)
+        : stripTrailingNewlines(stripLeadingNewlines(raw))
+    if (hasNonSeparatorContent(seg)) segments.push(seg)
     cursor = m.index + m[0].length
   }
-  const trailing = body.slice(cursor).trim()
-  if (trailing) segments.push(trailing)
+  const trailingRaw = body.slice(cursor)
+  const trailing = stripTrailingNewlines(stripLeadingNewlines(trailingRaw))
+  if (hasNonSeparatorContent(trailing)) segments.push(trailing)
 
   return {
     platform: canonicalPlatform,
