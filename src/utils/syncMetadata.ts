@@ -335,23 +335,62 @@ export function wrapSyncFooter(footerContent: string): string {
   return `<!-- gitsync:footer -->\n${footerContent}\n<!-- /gitsync:footer -->`
 }
 
-export function parseSyncMeta(text: string): SyncMeta | null {
-  if (!text) return null
+/**
+ * Extracts all valid gitsync:meta lines outside markdown code blocks.
+ */
+export function extractAllSyncMeta(text: string): SyncMeta[] {
+  if (!text) return []
   const normalized = normalizeLineEndings(text)
   const masked = maskMarkdownCode(normalized)
+  const metas: SyncMeta[] = []
 
-  let lastMeta: SyncMeta | null = null
   for (const match of masked.matchAll(SYNC_META_LINE_GLOBAL_REGEX)) {
     const id = Number.parseInt(match[3]!, 10)
-    if (!Number.isFinite(id)) continue
-    lastMeta = {
+    if (!Number.isSafeInteger(id) || id <= 0) continue
+    metas.push({
       platform: match[1] as SyncPlatform,
       type: match[2] as SyncEntityType,
       id,
-    }
+    })
   }
 
-  return lastMeta
+  return metas
+}
+
+export function parseSyncMeta(text: string): SyncMeta | null {
+  const metas = extractAllSyncMeta(text)
+  return metas.length === 1 ? metas[0]! : null
+}
+
+/**
+ * Returns true if the text contains at least one valid gitsync:meta line outside
+ * markdown code blocks, even when parseSyncMeta fails closed on duplicates.
+ */
+export function hasAnySyncMeta(text: string, type?: SyncEntityType): boolean {
+  const metas = extractAllSyncMeta(text)
+  return type ? metas.some(meta => meta.type === type) : metas.length > 0
+}
+
+/**
+ * Precomputes the set of source IDs referenced by any target body that carries
+ * ambiguous (2+) valid gitsync:meta lines outside markdown code blocks.
+ */
+export function collectAmbiguousSyncMetaIds(
+  bodies: Iterable<string>,
+  platform: SyncPlatform | undefined,
+  type: SyncEntityType,
+): Set<number> {
+  const ambiguousIds = new Set<number>()
+  for (const body of bodies) {
+    const metas = extractAllSyncMeta(body)
+    if (metas.length <= 1) continue
+    for (const meta of metas) {
+      if (meta.type === type && (!platform || meta.platform === platform)) {
+        ambiguousIds.add(meta.id)
+      }
+    }
+  }
+  return ambiguousIds
 }
 
 export function hasSyncMeta(text: string, type?: SyncEntityType): boolean {

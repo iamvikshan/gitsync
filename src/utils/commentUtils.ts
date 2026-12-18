@@ -1,13 +1,17 @@
 // src/utils/commentUtils.ts
+import MarkdownIt from 'markdown-it'
 import { Comment, Config } from '../../types'
 import { GitHubClient } from '../structures/GitHub'
 import { GitLabClient } from '../structures/GitLab'
 import {
   closeUnclosedCodeFence,
   formatSyncMeta,
+  hasAnySyncMeta,
   parseSyncMeta,
   SyncPlatform,
 } from './syncMetadata'
+
+const commonmarkParser = new MarkdownIt('commonmark')
 
 export interface CommentSyncOptions {
   enabled: boolean
@@ -31,6 +35,7 @@ export class CommentFormatter {
     sourceClient: GitHubClient | GitLabClient,
     _issueNumber: number,
     options: CommentSyncOptions,
+    neutralizeQuickActions = true,
   ): string {
     const isGitHub = sourceClient instanceof GitHubClient
     const platformLabel = isGitHub ? 'GitHub' : 'GitLab'
@@ -58,16 +63,21 @@ export class CommentFormatter {
         break
     }
 
+    const safeFormatted =
+      isGitHub && neutralizeQuickActions
+        ? this.neutralizeGitLabQuickActions(formattedComment)
+        : formattedComment
+
     if (comment.id !== undefined) {
       const marker = formatSyncMeta({
         platform: platformKey,
         type: 'comment',
         id: comment.id,
       })
-      return `${closeUnclosedCodeFence(formattedComment)}\n${marker}`
+      return `${closeUnclosedCodeFence(safeFormatted)}\n${marker}`
     }
 
-    return formattedComment
+    return safeFormatted
   }
 
   /**
@@ -146,6 +156,40 @@ export class CommentFormatter {
   }
 
   /**
+   * Escape prose lines that could execute as GitLab quick actions (e.g. /close, /label)
+   * while leaving multi-segment paths (/api/v1) and fenced/indented code blocks untouched.
+   */
+  static neutralizeGitLabQuickActions(body: string): string {
+    if (!body) return body
+    const normalized = body.replace(/\r\n?/g, '\n')
+    const lines = normalized.split('\n')
+    const codeLines = new Set<number>()
+
+    // Only exempt CommonMark block-level code tokens; multiline inline backtick
+    // spans are intentionally escaped to fail closed against GitLab's extractor
+    // when escaped backticks precede a span.
+    for (const token of commonmarkParser.parse(normalized, {})) {
+      if (
+        (token.type === 'fence' || token.type === 'code_block') &&
+        token.map
+      ) {
+        for (let lineIdx = token.map[0]; lineIdx < token.map[1]; lineIdx++) {
+          codeLines.add(lineIdx)
+        }
+      }
+    }
+
+    return lines
+      .map((line, idx) => {
+        if (codeLines.has(idx)) {
+          return line
+        }
+        return line.replace(/^([ \t]*)\/(?=[^\s/]+(?:[ \t]|$))/, '$1\\/')
+      })
+      .join('\n')
+  }
+
+  /**
    * Preserve markdown formatting in comments while escaping mentions and refs
    */
   private static preserveMarkdownFormatting(body: string): string {
@@ -182,7 +226,7 @@ export class CommentFormatter {
    * Check if a comment was created by gitsync (prevents echo loops and duplicates)
    */
   static isCommentSynced(commentBody: string): boolean {
-    return parseSyncMeta(commentBody)?.type === 'comment'
+    return hasAnySyncMeta(commentBody, 'comment')
   }
 
   /**

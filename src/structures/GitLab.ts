@@ -339,7 +339,10 @@ export class GitLabClient implements IClient {
   }
 
   // Delegate to pull request helper
-  async syncPullRequests(options?: { includeComments?: boolean }) {
+  async syncPullRequests(options?: {
+    includeComments?: boolean
+    strict?: boolean
+  }) {
     return this.mergeRequest.syncPullRequests(options)
   }
 
@@ -360,7 +363,7 @@ export class GitLabClient implements IClient {
   }
 
   // Delegate to issue helper
-  async syncIssues(options?: { includeComments?: boolean }) {
+  async syncIssues(options?: { includeComments?: boolean; strict?: boolean }) {
     return this.issues.syncIssues(options)
   }
 

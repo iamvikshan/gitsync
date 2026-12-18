@@ -5,9 +5,10 @@ import { GitLabClient } from '../structures/GitLab'
 import { CommentFormatter, CommentSyncOptions } from '../utils/commentUtils'
 import {
   closeUnclosedCodeFence,
+  extractAllSyncMeta,
   formatSyncMeta,
+  hasAnySyncMeta,
   maskMarkdownCode,
-  parseSyncMeta,
   stripLeadingNewlines,
   stripTrailingNewlines,
   SyncPlatform,
@@ -37,7 +38,11 @@ const LEGACY_COMMENT_HEADER_REGEXES = [
   /(?:^|\r?\n)[ \t]*---[ \t]*\r?\n[ \t]*\*Synced from (GitHub|GitLab) on \d{4}-\d{2}-\d{2}\*[ \t]*(?:\r?\n[ \t]*)*$/,
 ]
 
-const LEGACY_COMMENT_URL_ID_REGEX = /issuecomment-(\d+)|note_(\d+)/
+const LEGACY_GITHUB_COMMENT_URL_REGEX =
+  /https?:\/\/[^\s)>"']+\/(?:issues|pull)\/\d+#issuecomment-(\d+)(?![\dA-Za-z_-])/i
+
+const LEGACY_GITLAB_COMMENT_URL_REGEX =
+  /https?:\/\/[^\s)>"']+\/(?:-\/)?(?:issues|merge_requests)\/\d+#note_(\d+)(?![\dA-Za-z_-])/i
 
 function parseLegacyIssueFooter(
   body: string,
@@ -117,15 +122,22 @@ export function isLegacyMirroredComment(
   body: string,
   expectedOriginPlatform: SyncPlatform,
 ): boolean {
-  if (parseSyncMeta(body)) return false
+  if (hasAnySyncMeta(body)) return false
   return detectLegacyCommentPlatform(body) === expectedOriginPlatform
 }
 
-function extractLegacyCommentId(body: string): number | null {
+function extractLegacyCommentId(
+  body: string,
+  expectedOriginPlatform: SyncPlatform,
+): number | null {
   const masked = maskMarkdownCode(body)
-  const match = masked.match(LEGACY_COMMENT_URL_ID_REGEX)
-  if (!match) return null
-  const id = Number.parseInt(match[1] || match[2]!, 10)
+  const regex =
+    expectedOriginPlatform === 'github'
+      ? LEGACY_GITHUB_COMMENT_URL_REGEX
+      : LEGACY_GITLAB_COMMENT_URL_REGEX
+  const match = masked.match(regex)
+  if (!match?.[1]) return null
+  const id = Number.parseInt(match[1], 10)
   return Number.isFinite(id) ? id : null
 }
 
@@ -153,17 +165,36 @@ function buildLinkFreeCandidateIndex(
   }
 
   for (const origin of originComments) {
-    if (origin.id === undefined || !origin.author) continue
-    const formatted = CommentFormatter.formatSyncedComment(
+    if (
+      origin.id === undefined ||
+      !origin.author ||
+      hasAnySyncMeta(origin.body)
+    ) {
+      continue
+    }
+    const rawFormatted = CommentFormatter.formatSyncedComment(
       { ...origin, id: undefined, sourceUrl: undefined },
       originClient,
       entityNumber,
       noLinkOptions,
+      false,
     )
-    const key = normalizeLegacyCommentText(formatted)
-    const list = index.get(key) ?? []
-    list.push(origin.id)
-    index.set(key, list)
+    const keys = new Set<string>([normalizeLegacyCommentText(rawFormatted)])
+    if (originClient instanceof GitHubClient) {
+      const escapedFormatted = CommentFormatter.formatSyncedComment(
+        { ...origin, id: undefined, sourceUrl: undefined },
+        originClient,
+        entityNumber,
+        noLinkOptions,
+        true,
+      )
+      keys.add(normalizeLegacyCommentText(escapedFormatted))
+    }
+    for (const key of keys) {
+      const list = index.get(key) ?? []
+      list.push(origin.id)
+      index.set(key, list)
+    }
   }
 
   return index
@@ -190,7 +221,11 @@ async function migrateIssueSide(
 
   let migrated = 0
   for (const issue of issuesToScan) {
-    if (issue.number === undefined || parseSyncMeta(issue.body)) {
+    if (
+      issue.number === undefined ||
+      issue.confidential ||
+      hasAnySyncMeta(issue.body)
+    ) {
       continue
     }
 
@@ -200,6 +235,9 @@ async function migrateIssueSide(
     }
 
     const matchedOrigin = originByNumber.get(legacy.id)
+    if (matchedOrigin?.confidential) {
+      continue
+    }
     const originIssue: Issue = matchedOrigin ?? {
       ...issue,
       number: legacy.id,
@@ -312,10 +350,12 @@ export async function migrateLegacyPullRequests(
   const unmarkedTargets: PullRequest[] = []
 
   for (const targetPR of targetPRs) {
-    const meta = parseSyncMeta(targetPR.description)
-    if (meta) {
-      if (meta.type === 'pr' && meta.platform === sourcePlatform) {
-        alreadyReferencedSourceIds.add(meta.id)
+    const metas = extractAllSyncMeta(targetPR.description)
+    if (metas.length > 0) {
+      for (const meta of metas) {
+        if (meta.type === 'pr' && meta.platform === sourcePlatform) {
+          alreadyReferencedSourceIds.add(meta.id)
+        }
       }
       continue
     }
@@ -335,7 +375,7 @@ export async function migrateLegacyPullRequests(
   for (const src of sourcePRs) {
     if (
       src.number === undefined ||
-      parseSyncMeta(src.description) ||
+      hasAnySyncMeta(src.description) ||
       alreadyReferencedSourceIds.has(src.number)
     ) {
       continue
@@ -415,7 +455,11 @@ async function stampCommentMeta(
     type: 'comment',
     id: sourceCommentId,
   })
-  const migratedBody = `${closeUnclosedCodeFence(comment.body)}\n${marker}`
+  const safeBaseBody =
+    client instanceof GitLabClient
+      ? CommentFormatter.neutralizeGitLabQuickActions(comment.body)
+      : comment.body
+  const migratedBody = `${closeUnclosedCodeFence(safeBaseBody)}\n${marker}`
 
   try {
     if (entityType === 'issue') {
@@ -450,9 +494,6 @@ async function stampCommentMeta(
     comment.body = migratedBody
     return true
   } catch (error) {
-    // Stamp in memory so this run does not re-post a duplicate comment;
-    // next run fetches the unmarked comment and retries persistence.
-    comment.body = migratedBody
     core.warning(
       `Failed to migrate legacy comment #${comment.id} on ${entityType} #${entityNumber}: ${
         error instanceof Error ? error.message : String(error)
@@ -467,6 +508,96 @@ async function stampCommentMeta(
  * source (prevents echo loops back to origin) by stamping `gitsync:meta`.
  * Supports both URL-linked legacy comments and strict 1-to-1 link-free comments.
  */
+const MINIMAL_ATTRIBUTION_SUFFIX_REGEX = /(?:^|\n\n)— @[^\n]+$/
+
+export interface CommentMigrationResult {
+  migratedCount: number
+  quarantinedSourceIds: Set<number>
+  quarantinedTargetIds: Set<number>
+  skipSync: boolean
+}
+
+type Side = 'source' | 'target'
+type ClaimKind = 'existing' | 'url' | 'linkfree'
+
+interface ClaimEdge {
+  ownerSide: Side
+  ownerIdx: number
+  originSide: Side
+  originId: number
+  kind: ClaimKind
+}
+
+function collectLinkFreeEdges(params: {
+  ownerSide: Side
+  originSide: Side
+  originClient: GitHubClient | GitLabClient
+  originEntityNumber: number
+  ownerComments: Comment[]
+  originComments: Comment[]
+  expectedOriginPlatform: SyncPlatform
+  originFormatOptions: CommentSyncOptions
+  urlClaimedOwnerIndices: Set<number>
+}): ClaimEdge[] {
+  const {
+    ownerSide,
+    originSide,
+    originClient,
+    originEntityNumber,
+    ownerComments,
+    originComments,
+    expectedOriginPlatform,
+    originFormatOptions,
+    urlClaimedOwnerIndices,
+  } = params
+
+  const allowMinimalAttribution =
+    originFormatOptions.attribution.format === 'minimal' &&
+    originFormatOptions.attribution.includeAuthor
+
+  const candidates: Array<{ ownerIdx: number; key: string }> = []
+  for (let i = 0; i < ownerComments.length; i++) {
+    const comment = ownerComments[i]!
+    if (hasAnySyncMeta(comment.body)) continue
+    if (urlClaimedOwnerIndices.has(i)) continue
+    const legacyPlatform = detectLegacyCommentPlatform(comment.body)
+    const normalizedKey = normalizeLegacyCommentText(comment.body)
+    const isEligible =
+      legacyPlatform === expectedOriginPlatform ||
+      (allowMinimalAttribution &&
+        legacyPlatform === null &&
+        MINIMAL_ATTRIBUTION_SUFFIX_REGEX.test(normalizedKey))
+    if (!isEligible) continue
+    candidates.push({ ownerIdx: i, key: normalizedKey })
+  }
+
+  if (candidates.length === 0) {
+    return []
+  }
+
+  const originIndex = buildLinkFreeCandidateIndex(
+    originComments,
+    originClient,
+    originEntityNumber,
+    originFormatOptions,
+  )
+
+  const edges: ClaimEdge[] = []
+  for (const { ownerIdx, key } of candidates) {
+    const rawOriginIds = originIndex.get(key) ?? []
+    for (const originId of rawOriginIds) {
+      edges.push({
+        ownerSide,
+        ownerIdx,
+        originSide,
+        originId,
+        kind: 'linkfree',
+      })
+    }
+  }
+  return edges
+}
+
 export async function migrateLegacyComments(params: {
   source: GitHubClient | GitLabClient
   target: GitHubClient | GitLabClient
@@ -478,7 +609,8 @@ export async function migrateLegacyComments(params: {
   sourcePlatform: SyncPlatform
   targetPlatform: SyncPlatform
   commentSyncOptions?: CommentSyncOptions
-}): Promise<number> {
+  reverseCommentSyncOptions?: CommentSyncOptions
+}): Promise<CommentMigrationResult> {
   const {
     source,
     target,
@@ -490,107 +622,267 @@ export async function migrateLegacyComments(params: {
     sourcePlatform,
     targetPlatform,
     commentSyncOptions,
+    reverseCommentSyncOptions,
   } = params
 
-  let migrated = 0
-
-  const alreadyClaimedSourceIds = new Set<number>()
-  for (const comment of targetComments) {
-    const meta = parseSyncMeta(comment.body)
-    if (meta?.type === 'comment' && meta.platform === sourcePlatform) {
-      alreadyClaimedSourceIds.add(meta.id)
-    }
+  const commentsBySide: Record<Side, Comment[]> = {
+    source: sourceComments,
+    target: targetComments,
   }
 
-  let linkFreeSourceIndex: Map<string, number[]> | null = null
-  const linkFreeTargetBuckets = new Map<string, Comment[]>()
-  const urlMigratedTargets: Array<{ comment: Comment; sourceId: number }> = []
+  // Canonical graph node key:
+  // - comments with a numeric id map to `${side}:id:${id}` so owner and origin
+  //   references to the same comment share one node.
+  // - comments without an id map to `${side}:idx:${index}`.
+  const ownerNodeKey = (side: Side, idx: number): string => {
+    const comment = commentsBySide[side][idx]!
+    return comment.id !== undefined
+      ? `${side}:id:${comment.id}`
+      : `${side}:idx:${idx}`
+  }
+  const originNodeKey = (side: Side, id: number): string => `${side}:id:${id}`
 
-  for (const comment of targetComments) {
-    if (parseSyncMeta(comment.body)) continue
+  const allEdges: ClaimEdge[] = []
+
+  // 1. Target-side existing markers & URL claims (target -> source)
+  const targetUrlClaimedIndices = new Set<number>()
+  for (let i = 0; i < targetComments.length; i++) {
+    const comment = targetComments[i]!
+    const metas = extractAllSyncMeta(comment.body)
+    if (metas.length > 0) {
+      for (const meta of metas) {
+        if (meta.type === 'comment' && meta.platform === sourcePlatform) {
+          allEdges.push({
+            ownerSide: 'target',
+            ownerIdx: i,
+            originSide: 'source',
+            originId: meta.id,
+            kind: 'existing',
+          })
+        }
+      }
+      continue
+    }
     const legacyPlatform = detectLegacyCommentPlatform(comment.body)
     if (legacyPlatform !== sourcePlatform) continue
-
-    const sourceId = extractLegacyCommentId(comment.body)
+    const sourceId = extractLegacyCommentId(comment.body, sourcePlatform)
     if (sourceId !== null) {
-      urlMigratedTargets.push({ comment, sourceId })
-      alreadyClaimedSourceIds.add(sourceId)
-    } else if (commentSyncOptions) {
-      const key = normalizeLegacyCommentText(comment.body)
-      const bucket = linkFreeTargetBuckets.get(key) ?? []
-      bucket.push(comment)
-      linkFreeTargetBuckets.set(key, bucket)
+      targetUrlClaimedIndices.add(i)
+      allEdges.push({
+        ownerSide: 'target',
+        ownerIdx: i,
+        originSide: 'source',
+        originId: sourceId,
+        kind: 'url',
+      })
     }
   }
 
-  for (const { comment, sourceId } of urlMigratedTargets) {
-    if (
-      await stampCommentMeta(
-        target,
-        entityType,
-        targetEntityNumber,
-        comment,
-        sourcePlatform,
-        sourceId,
-      )
-    ) {
-      migrated++
-    }
-  }
-
-  if (linkFreeTargetBuckets.size > 0 && commentSyncOptions) {
-    linkFreeSourceIndex = buildLinkFreeCandidateIndex(
-      sourceComments,
-      source,
-      sourceEntityNumber ?? targetEntityNumber,
-      commentSyncOptions,
+  // 2. Target-side link-free candidates (target -> source)
+  if (commentSyncOptions) {
+    allEdges.push(
+      ...collectLinkFreeEdges({
+        ownerSide: 'target',
+        originSide: 'source',
+        originClient: source,
+        originEntityNumber: sourceEntityNumber ?? targetEntityNumber,
+        ownerComments: targetComments,
+        originComments: sourceComments,
+        expectedOriginPlatform: sourcePlatform,
+        originFormatOptions: commentSyncOptions,
+        urlClaimedOwnerIndices: targetUrlClaimedIndices,
+      }),
     )
-    for (const [key, bucket] of linkFreeTargetBuckets.entries()) {
-      if (bucket.length !== 1) continue
-      const matchingOriginIds = (linkFreeSourceIndex.get(key) ?? []).filter(
-        id => !alreadyClaimedSourceIds.has(id),
-      )
-      if (matchingOriginIds.length !== 1) continue
-      const matchedId = matchingOriginIds[0]!
-      alreadyClaimedSourceIds.add(matchedId)
-      if (
-        await stampCommentMeta(
-          target,
-          entityType,
-          targetEntityNumber,
-          bucket[0]!,
-          sourcePlatform,
-          matchedId,
-        )
-      ) {
-        migrated++
-      }
-    }
   }
 
+  // 3. Source-side existing markers, URL claims & link-free candidates (source -> target)
+  const sourceUrlClaimedIndices = new Set<number>()
   if (sourceEntityNumber !== undefined) {
-    for (const comment of sourceComments) {
-      if (parseSyncMeta(comment.body)) continue
+    for (let i = 0; i < sourceComments.length; i++) {
+      const comment = sourceComments[i]!
+      const metas = extractAllSyncMeta(comment.body)
+      if (metas.length > 0) {
+        for (const meta of metas) {
+          if (meta.type === 'comment' && meta.platform === targetPlatform) {
+            allEdges.push({
+              ownerSide: 'source',
+              ownerIdx: i,
+              originSide: 'target',
+              originId: meta.id,
+              kind: 'existing',
+            })
+          }
+        }
+        continue
+      }
       const legacyPlatform = detectLegacyCommentPlatform(comment.body)
       if (legacyPlatform !== targetPlatform) continue
+      const targetId = extractLegacyCommentId(comment.body, targetPlatform)
+      if (targetId !== null) {
+        sourceUrlClaimedIndices.add(i)
+        allEdges.push({
+          ownerSide: 'source',
+          ownerIdx: i,
+          originSide: 'target',
+          originId: targetId,
+          kind: 'url',
+        })
+      }
+    }
 
-      const originId = extractLegacyCommentId(comment.body)
-      if (originId === null) continue
+    if (reverseCommentSyncOptions) {
+      allEdges.push(
+        ...collectLinkFreeEdges({
+          ownerSide: 'source',
+          originSide: 'target',
+          originClient: target,
+          originEntityNumber: targetEntityNumber,
+          ownerComments: sourceComments,
+          originComments: targetComments,
+          expectedOriginPlatform: targetPlatform,
+          originFormatOptions: reverseCommentSyncOptions,
+          urlClaimedOwnerIndices: sourceUrlClaimedIndices,
+        }),
+      )
+    }
+  }
 
-      if (
-        await stampCommentMeta(
-          source,
-          entityType,
-          sourceEntityNumber,
-          comment,
-          targetPlatform,
-          originId,
-        )
-      ) {
-        migrated++
+  // 4. Joint conflict detection across ALL claim types and BOTH directions before stamping
+  const outgoingOriginsByOwner = new Map<string, Set<string>>()
+  const incomingOwnersByOrigin = new Map<string, Set<string>>()
+  const adjacency = new Map<string, Set<string>>()
+
+  const addAdj = (a: string, b: string) => {
+    const setA = adjacency.get(a) ?? new Set<string>()
+    setA.add(b)
+    adjacency.set(a, setA)
+    const setB = adjacency.get(b) ?? new Set<string>()
+    setB.add(a)
+    adjacency.set(b, setB)
+  }
+
+  for (const edge of allEdges) {
+    const ownerKey = ownerNodeKey(edge.ownerSide, edge.ownerIdx)
+    const originKey = originNodeKey(edge.originSide, edge.originId)
+
+    const out = outgoingOriginsByOwner.get(ownerKey) ?? new Set<string>()
+    out.add(originKey)
+    outgoingOriginsByOwner.set(ownerKey, out)
+
+    const inc = incomingOwnersByOrigin.get(originKey) ?? new Set<string>()
+    inc.add(ownerKey)
+    incomingOwnersByOrigin.set(originKey, inc)
+
+    addAdj(ownerKey, originKey)
+  }
+
+  const conflictSeeds = new Set<string>()
+  for (const [ownerKey, origins] of outgoingOriginsByOwner.entries()) {
+    if (origins.size > 1) {
+      conflictSeeds.add(ownerKey)
+    }
+    // Cross-direction role conflict: same comment is both mirror and claimed origin
+    if (incomingOwnersByOrigin.has(ownerKey)) {
+      conflictSeeds.add(ownerKey)
+    }
+  }
+  for (const [originKey, owners] of incomingOwnersByOrigin.entries()) {
+    if (owners.size > 1) {
+      conflictSeeds.add(originKey)
+    }
+  }
+
+  // Expand every conflict seed to its full connected component so neither
+  // side stamps or re-posts any comment participating in the conflict.
+  const quarantinedNodes = new Set<string>()
+  const queue = Array.from(conflictSeeds)
+  for (const seed of queue) {
+    quarantinedNodes.add(seed)
+  }
+  while (queue.length > 0) {
+    const curr = queue.shift()!
+    for (const neighbor of adjacency.get(curr) ?? []) {
+      if (!quarantinedNodes.has(neighbor)) {
+        quarantinedNodes.add(neighbor)
+        queue.push(neighbor)
       }
     }
   }
 
-  return migrated
+  const quarantinedSourceIds = new Set<number>()
+  const quarantinedTargetIds = new Set<number>()
+  let skipSync = false
+
+  const recordQuarantinedNode = (nodeKey: string) => {
+    const [side, kind, rawVal] = nodeKey.split(':')
+    if (kind === 'id') {
+      const id = Number.parseInt(rawVal!, 10)
+      if (Number.isFinite(id)) {
+        if (side === 'source') {
+          quarantinedSourceIds.add(id)
+        } else {
+          quarantinedTargetIds.add(id)
+        }
+      }
+    } else {
+      // Conflicted comment lacks a stable numeric ID: conservatively skip entity sync.
+      skipSync = true
+    }
+  }
+
+  for (const nodeKey of quarantinedNodes) {
+    recordQuarantinedNode(nodeKey)
+  }
+
+  // 5. Stamp only non-quarantined URL & link-free edges
+  let migratedCount = 0
+  for (const edge of allEdges) {
+    if (edge.kind === 'existing') continue
+    const ownerKey = ownerNodeKey(edge.ownerSide, edge.ownerIdx)
+    const originKey = originNodeKey(edge.originSide, edge.originId)
+    if (quarantinedNodes.has(ownerKey) || quarantinedNodes.has(originKey)) {
+      continue
+    }
+
+    const ownerComment = commentsBySide[edge.ownerSide][edge.ownerIdx]!
+    const ownerClient = edge.ownerSide === 'target' ? target : source
+    const ownerEntityNumber =
+      edge.ownerSide === 'target' ? targetEntityNumber : sourceEntityNumber!
+    const expectedOriginPlatform =
+      edge.originSide === 'source' ? sourcePlatform : targetPlatform
+
+    const stamped = await stampCommentMeta(
+      ownerClient,
+      entityType,
+      ownerEntityNumber,
+      ownerComment,
+      expectedOriginPlatform,
+      edge.originId,
+    )
+    if (stamped) {
+      migratedCount++
+    } else {
+      // Failed stamp (or missing comment.id): quarantine both endpoints for this run
+      // so neither side re-posts a duplicate while leaving in-memory body truthful.
+      recordQuarantinedNode(ownerKey)
+      recordQuarantinedNode(originKey)
+    }
+  }
+
+  if (
+    quarantinedSourceIds.size > 0 ||
+    quarantinedTargetIds.size > 0 ||
+    skipSync
+  ) {
+    core.warning(
+      `Quarantined ambiguous legacy comment migration on ${entityType} #${targetEntityNumber} (sourceIds=[${Array.from(quarantinedSourceIds).join(',')}], targetIds=[${Array.from(quarantinedTargetIds).join(',')}], skipSync=${skipSync})`,
+    )
+  }
+
+  return {
+    migratedCount,
+    quarantinedSourceIds,
+    quarantinedTargetIds,
+    skipSync,
+  }
 }

@@ -27,15 +27,6 @@ export interface PullRequest {
   labels: string[]
   state?: 'open' | 'closed' | 'merged'
   comments?: Comment[]
-  reviews?: Review[]
-}
-
-export interface Review {
-  id: number
-  state: 'approved' | 'changes_requested' | 'commented'
-  body: string
-  author: string
-  createdAt: string
 }
 
 // tags and releases interface
@@ -73,6 +64,7 @@ export interface Issue {
   state?: 'open' | 'closed'
   labels: string[]
   comments?: Comment[]
+  confidential?: boolean
 }
 
 export interface IssueComparison {

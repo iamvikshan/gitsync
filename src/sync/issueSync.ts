@@ -6,7 +6,10 @@ import { CommentFormatter, getCommentSyncOptions } from '../utils/commentUtils'
 import { LabelHelper } from '../utils/labelsUtils'
 import {
   closeUnclosedCodeFence,
+  extractAllSyncMeta,
   formatSyncMeta,
+  collectAmbiguousSyncMetaIds,
+  hasAnySyncMeta,
   normalizeSyncedBody,
   parseSyncMeta,
   stripSyncFooter,
@@ -52,7 +55,7 @@ function findMatchingTargetIssue(
     return targetIssues.find(targetIssue => {
       if (
         targetIssue.number !== sourceMeta.id ||
-        parseSyncMeta(targetIssue.body)
+        hasAnySyncMeta(targetIssue.body)
       ) {
         return false
       }
@@ -69,6 +72,11 @@ function findMatchingTargetIssue(
   return undefined
 }
 
+/**
+ * Strict pairing matcher for comment-only sync.
+ * Refuses bare title-only matches and uncorroborated source markers so
+ * unrelated threads cannot receive mirrored comments.
+ */
 export function compareIssues(
   sourceIssues: Issue[],
   targetIssues: Issue[],
@@ -78,8 +86,21 @@ export function compareIssues(
 ): IssueComparison[] {
   const comparisons: IssueComparison[] = []
   const allowReverseMeta = options?.allowReverseMeta ?? false
+  const ambiguousTargetIds = collectAmbiguousSyncMetaIds(
+    targetIssues.map(target => target.body),
+    sourcePlatform,
+    'issue',
+  )
 
   for (const sourceIssue of sourceIssues) {
+    if (sourceIssue.confidential) {
+      comparisons.push({
+        sourceIssue,
+        action: 'skip',
+      })
+      continue
+    }
+
     const targetIssue = findMatchingTargetIssue(
       sourceIssue,
       targetIssues,
@@ -90,10 +111,15 @@ export function compareIssues(
 
     if (!targetIssue) {
       const sourceMeta = parseSyncMeta(sourceIssue.body)
+      const hasAmbiguousTarget =
+        sourceIssue.number !== undefined &&
+        ambiguousTargetIds.has(sourceIssue.number)
       if (
-        sourceMeta?.type === 'issue' &&
-        targetPlatform &&
-        sourceMeta.platform === targetPlatform
+        hasAmbiguousTarget ||
+        (sourceMeta?.type === 'issue' &&
+          targetPlatform &&
+          sourceMeta.platform === targetPlatform) ||
+        (!sourceMeta && hasAnySyncMeta(sourceIssue.body, 'issue'))
       ) {
         comparisons.push({
           sourceIssue,
@@ -104,6 +130,15 @@ export function compareIssues(
       comparisons.push({
         sourceIssue,
         action: 'create',
+      })
+      continue
+    }
+
+    if (targetIssue.confidential) {
+      comparisons.push({
+        sourceIssue,
+        targetIssue,
+        action: 'skip',
       })
       continue
     }
@@ -335,6 +370,193 @@ export async function syncIssues(
   }
 }
 
+/**
+ * Synchronize comments only onto already-matched target issues without
+ * creating, updating, or closing parent issues.
+ */
+export async function syncIssueCommentsOnly(
+  source: GitHubClient | GitLabClient,
+  target: GitHubClient | GitLabClient,
+): Promise<void> {
+  const sourcePlatform: SyncPlatform =
+    source instanceof GitHubClient ? 'github' : 'gitlab'
+  const targetPlatform: SyncPlatform =
+    sourcePlatform === 'github' ? 'gitlab' : 'github'
+
+  const commentSyncOptions = getCommentSyncOptions(
+    source.config,
+    'issues',
+    sourcePlatform,
+  )
+  if (!commentSyncOptions.enabled) {
+    return
+  }
+
+  const sourceIssues = await source.syncIssues({ strict: true })
+  const targetIssues = await target.syncIssues({
+    includeComments: false,
+    strict: true,
+  })
+
+  const targetBySourceId = new Map<number, Issue>()
+  const ambiguousSourceIds = new Set<number>()
+  const contestedTargetNumbers = new Set<number>()
+  const targetByNumber = new Map<number, Issue>()
+  for (const targetIssue of targetIssues) {
+    if (targetIssue.number !== undefined) {
+      targetByNumber.set(targetIssue.number, targetIssue)
+    }
+    const metas = extractAllSyncMeta(targetIssue.body)
+    if (metas.length > 1) {
+      if (targetIssue.number !== undefined) {
+        contestedTargetNumbers.add(targetIssue.number)
+      }
+      for (const meta of metas) {
+        if (meta.type === 'issue' && meta.platform === sourcePlatform) {
+          const existing = targetBySourceId.get(meta.id)
+          if (existing?.number !== undefined) {
+            contestedTargetNumbers.add(existing.number)
+          }
+          targetBySourceId.delete(meta.id)
+          ambiguousSourceIds.add(meta.id)
+        }
+      }
+    } else if (metas.length === 1) {
+      const meta = metas[0]!
+      if (meta.type === 'issue' && meta.platform === sourcePlatform) {
+        if (ambiguousSourceIds.has(meta.id)) {
+          if (targetIssue.number !== undefined) {
+            contestedTargetNumbers.add(targetIssue.number)
+          }
+          continue
+        }
+        if (targetBySourceId.has(meta.id)) {
+          const firstTarget = targetBySourceId.get(meta.id)
+          if (firstTarget?.number !== undefined) {
+            contestedTargetNumbers.add(firstTarget.number)
+          }
+          if (targetIssue.number !== undefined) {
+            contestedTargetNumbers.add(targetIssue.number)
+          }
+          targetBySourceId.delete(meta.id)
+          ambiguousSourceIds.add(meta.id)
+        } else {
+          targetBySourceId.set(meta.id, targetIssue)
+        }
+      }
+    }
+  }
+
+  const isCorroboratedIssuePair = (sourceIssue: Issue, candidate: Issue) => {
+    if (candidate.title === sourceIssue.title) {
+      return true
+    }
+    const cleanSourceBody = normalizeSyncedBody(sourceIssue.body)
+    return (
+      cleanSourceBody.length > 0 &&
+      cleanSourceBody === normalizeSyncedBody(candidate.body)
+    )
+  }
+
+  // Pass 1: Resolve all corroborated (source -> target) claims across both
+  // forward and reverse paths for ALL source issues (even those with 0 comments)
+  // so ambiguous multi-target or shared-target claims fail closed.
+  const resolvedPairs: Array<{ sourceIssue: Issue; targetNumber: number }> = []
+  const targetClaimCount = new Map<number, number>()
+
+  for (const sourceIssue of sourceIssues) {
+    const claimedTargets = new Set<number>()
+    const eligibleTargets = new Set<number>()
+
+    if (sourceIssue.number !== undefined) {
+      const forwardCandidate = targetBySourceId.get(sourceIssue.number)
+      if (
+        forwardCandidate?.number !== undefined &&
+        isCorroboratedIssuePair(sourceIssue, forwardCandidate)
+      ) {
+        claimedTargets.add(forwardCandidate.number)
+        eligibleTargets.add(forwardCandidate.number)
+      }
+    }
+
+    const sourceMeta = parseSyncMeta(sourceIssue.body)
+    if (
+      sourceMeta?.type === 'issue' &&
+      sourceMeta.platform === targetPlatform
+    ) {
+      const reverseCandidate = targetByNumber.get(sourceMeta.id)
+      if (
+        reverseCandidate?.number !== undefined &&
+        isCorroboratedIssuePair(sourceIssue, reverseCandidate)
+      ) {
+        claimedTargets.add(reverseCandidate.number)
+        const isAmbiguousSource =
+          sourceIssue.number !== undefined &&
+          ambiguousSourceIds.has(sourceIssue.number)
+        if (
+          !isAmbiguousSource &&
+          !contestedTargetNumbers.has(reverseCandidate.number) &&
+          !hasAnySyncMeta(reverseCandidate.body)
+        ) {
+          eligibleTargets.add(reverseCandidate.number)
+        }
+      }
+    }
+
+    for (const targetNumber of claimedTargets) {
+      targetClaimCount.set(
+        targetNumber,
+        (targetClaimCount.get(targetNumber) ?? 0) + 1,
+      )
+    }
+
+    if (claimedTargets.size === 1 && eligibleTargets.size === 1) {
+      const [targetNumber] = eligibleTargets
+      resolvedPairs.push({ sourceIssue, targetNumber: targetNumber! })
+    }
+  }
+
+  const uniqueTargetBySource = new Map<Issue, number>()
+  for (const { sourceIssue, targetNumber } of resolvedPairs) {
+    if (targetClaimCount.get(targetNumber) === 1) {
+      uniqueTargetBySource.set(sourceIssue, targetNumber)
+    }
+  }
+
+  core.startGroup('Issue Comment-Only Operations')
+  try {
+    for (const sourceIssue of sourceIssues) {
+      try {
+        if (
+          sourceIssue.confidential ||
+          !sourceIssue.comments ||
+          sourceIssue.comments.length === 0
+        ) {
+          continue
+        }
+
+        const targetNumber = uniqueTargetBySource.get(sourceIssue)
+        if (targetNumber === undefined) {
+          core.debug(
+            `Skipping comments for unmatched issue "${sourceIssue.title}"`,
+          )
+          continue
+        }
+
+        await syncIssueComments(source, target, sourceIssue, targetNumber)
+      } catch (error) {
+        core.warning(
+          `Failed to sync comments for issue "${sourceIssue.title}": ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        )
+      }
+    }
+  } finally {
+    core.endGroup()
+  }
+}
+
 async function createIssue(
   target: GitHubClient | GitLabClient,
   comparison: IssueComparison,
@@ -373,7 +595,11 @@ export async function syncIssueComments(
   targetIssueNumber: number,
   options?: { isNewTarget?: boolean },
 ): Promise<void> {
-  if (!sourceIssue.comments || sourceIssue.comments.length === 0) {
+  if (
+    sourceIssue.confidential ||
+    !sourceIssue.comments ||
+    sourceIssue.comments.length === 0
+  ) {
     return
   }
 
@@ -386,6 +612,11 @@ export async function syncIssueComments(
     'issues',
     sourcePlatform,
   )
+  const reverseCommentSyncOptions = getCommentSyncOptions(
+    target.config,
+    'issues',
+    targetPlatform,
+  )
 
   if (!commentSyncOptions.enabled) {
     return
@@ -396,7 +627,7 @@ export async function syncIssueComments(
       ? []
       : await getExistingTargetComments(target, targetIssueNumber)
 
-    await migrateLegacyComments({
+    const migrationResult = await migrateLegacyComments({
       source,
       target,
       entityType: 'issue',
@@ -407,13 +638,23 @@ export async function syncIssueComments(
       sourcePlatform,
       targetPlatform,
       commentSyncOptions,
+      reverseCommentSyncOptions,
     })
 
-    // Filter out comments that were already synced from another platform (prevents echo loops)
+    if (migrationResult.skipSync) {
+      core.warning(
+        `Skipping comment sync for issue #${targetIssueNumber} due to ambiguous legacy comment without stable ID`,
+      )
+      return
+    }
+
+    // Filter out comments that were already synced from another platform or quarantined (prevents echo loops)
     const nativeComments = sourceIssue.comments.filter(
       comment =>
         !CommentFormatter.isCommentSynced(comment.body) &&
-        !isLegacyMirroredComment(comment.body, targetPlatform),
+        !isLegacyMirroredComment(comment.body, targetPlatform) &&
+        (comment.id === undefined ||
+          !migrationResult.quarantinedSourceIds.has(comment.id)),
     )
 
     if (nativeComments.length === 0) {
@@ -422,6 +663,12 @@ export async function syncIssueComments(
 
     core.info(
       `Syncing ${nativeComments.length} comments for issue "${sourceIssue.title}" -> target #${targetIssueNumber}`,
+    )
+
+    const ambiguousTargetCommentIds = collectAmbiguousSyncMetaIds(
+      existingComments.map(comment => comment.body),
+      sourcePlatform,
+      'comment',
     )
 
     for (const sourceComment of nativeComments) {
@@ -455,6 +702,15 @@ export async function syncIssueComments(
           )
         }
       } else {
+        if (
+          sourceComment.id !== undefined &&
+          ambiguousTargetCommentIds.has(sourceComment.id)
+        ) {
+          core.debug(
+            `Skipping comment #${sourceComment.id} on target issue #${targetIssueNumber} due to ambiguous target sync metadata`,
+          )
+          continue
+        }
         await createTargetComment(target, targetIssueNumber, formattedComment)
         core.debug(
           `Created comment by @${sourceComment.author} on target issue #${targetIssueNumber}`,

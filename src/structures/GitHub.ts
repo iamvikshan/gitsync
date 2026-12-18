@@ -162,6 +162,7 @@ export class GitHubClient implements IClient {
 
   async syncPullRequests(options?: {
     includeComments?: boolean
+    strict?: boolean
   }): Promise<PullRequest[]> {
     return this.pullRequest.syncPullRequests(options)
   }
@@ -186,7 +187,10 @@ export class GitHubClient implements IClient {
   }
 
   // sync issues
-  async syncIssues(options?: { includeComments?: boolean }): Promise<Issue[]> {
+  async syncIssues(options?: {
+    includeComments?: boolean
+    strict?: boolean
+  }): Promise<Issue[]> {
     return this.issue.syncIssues(options)
   }
 

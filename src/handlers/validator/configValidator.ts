@@ -16,13 +16,17 @@ export async function validateConfig(config: Config): Promise<Config> {
     // Handle GitHub configuration
     if (config.github.enabled) {
       const { token, warnings } = TokenManager.getGitHubToken()
+      const effectiveToken = token || config.github.token
+      if (!token && effectiveToken) {
+        core.setSecret(effectiveToken)
+      }
 
       // Log warnings with color and specific codes
       warnings.forEach(warning =>
         logWarning('EAUTH1', warning, { platform: 'GitHub' }),
       )
 
-      if (config.gitlab.enabled && !token) {
+      if (config.gitlab.enabled && !effectiveToken) {
         errors.push(
           new ValidationError(
             'EAUTH3',
@@ -87,20 +91,25 @@ export async function validateConfig(config: Config): Promise<Config> {
     // Handle GitLab configuration
     if (config.gitlab.enabled) {
       const { token } = TokenManager.getGitLabToken()
+      const effectiveToken = token || config.gitlab.token
+      if (!token && effectiveToken) {
+        core.setSecret(effectiveToken)
+      }
 
       // Check if GitLab token is needed for sending data
       const needsGitLabToken =
         config.github.enabled &&
         config.gitlab.sync &&
-        Object.values(config.gitlab.sync).some(
-          entity =>
-            typeof entity === 'object' &&
-            entity !== null &&
-            'enabled' in entity &&
-            Boolean((entity as { enabled?: boolean }).enabled),
-        )
+        Object.values(config.gitlab.sync).some(entity => {
+          if (typeof entity !== 'object' || entity === null) return false
+          const syncEntity = entity as {
+            enabled?: boolean
+            comments?: { enabled?: boolean }
+          }
+          return Boolean(syncEntity.enabled || syncEntity.comments?.enabled)
+        })
 
-      if (needsGitLabToken && !token) {
+      if (needsGitLabToken && !effectiveToken) {
         errors.push(
           new ValidationError(
             'EAUTH3',

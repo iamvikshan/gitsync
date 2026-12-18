@@ -1,5 +1,5 @@
 import * as core from '@actions/core'
-import { Repository, Config, PullRequest, Comment, Review } from '../../types'
+import { Repository, Config, PullRequest, Comment } from '../../types'
 import { LabelHelper } from '@/src/utils/labelsUtils'
 import { GitHub } from '@actions/github/lib/utils'
 import { Gitlab } from '@gitbeaker/core'
@@ -42,6 +42,7 @@ export class PullRequestHelper {
 
   async syncPullRequests(options?: {
     includeComments?: boolean
+    strict?: boolean
   }): Promise<PullRequest[]> {
     if (this.platform === 'github') {
       return this.syncGitHubPullRequests(options)
@@ -52,6 +53,7 @@ export class PullRequestHelper {
 
   private async syncGitHubPullRequests(options?: {
     includeComments?: boolean
+    strict?: boolean
   }): Promise<PullRequest[]> {
     if (!this.isPullRequestSyncActive()) {
       return []
@@ -69,26 +71,40 @@ export class PullRequestHelper {
 
       const shouldFetchComments =
         options?.includeComments ?? this.isPullRequestCommentSyncActive()
+      let failedCommentFetches = 0
       const processedPRs: PullRequest[] = await mapWithConcurrency(
         prs,
         GITHUB_FETCH_CONCURRENCY,
         async (pr): Promise<PullRequest> => {
-          const comments = shouldFetchComments
-            ? await octokit.paginate(octokit.rest.issues.listComments, {
-                ...this.repo,
-                issue_number: pr.number,
-                per_page: 100,
-              })
-            : []
-
-          const reviews = await octokit.paginate(
-            octokit.rest.pulls.listReviews,
-            {
-              ...this.repo,
-              pull_number: pr.number,
-              per_page: 100,
-            },
-          )
+          let comments: Array<{
+            id: number
+            body?: string | null
+            user?: { login?: string } | null
+            created_at: string
+            updated_at?: string
+            html_url?: string
+          }> = []
+          if (shouldFetchComments) {
+            try {
+              comments = await octokit.paginate(
+                octokit.rest.issues.listComments,
+                {
+                  ...this.repo,
+                  issue_number: pr.number,
+                  per_page: 100,
+                },
+              )
+            } catch (commentError) {
+              failedCommentFetches++
+              core.warning(
+                `Failed to fetch comments for GitHub PR #${pr.number}: ${
+                  commentError instanceof Error
+                    ? commentError.message
+                    : String(commentError)
+                }`,
+              )
+            }
+          }
 
           return {
             id: pr.id,
@@ -108,22 +124,22 @@ export class PullRequestHelper {
               body: comment.body || '',
               author: comment.user?.login || '',
               createdAt: comment.created_at,
-              updatedAt: comment.updated_at,
-              sourceUrl: comment.html_url,
-            })),
-            reviews: reviews.map((review): Review => ({
-              id: review.id,
-              state: review.state.toLowerCase() as
-                | 'approved'
-                | 'changes_requested'
-                | 'commented',
-              body: review.body || '',
-              author: review.user?.login || '',
-              createdAt: review.submitted_at || '',
+              ...(comment.updated_at !== undefined
+                ? { updatedAt: comment.updated_at }
+                : {}),
+              ...(comment.html_url !== undefined
+                ? { sourceUrl: comment.html_url }
+                : {}),
             })),
           }
         },
       )
+
+      if (failedCommentFetches > 0) {
+        core.warning(
+          `${failedCommentFetches} PR(s) had comment fetch failures and will be retried next run`,
+        )
+      }
 
       core.info(
         `\x1b[32m✓ Pull Requests Fetched: ${processedPRs.length} PRs\x1b[0m`,
@@ -133,12 +149,16 @@ export class PullRequestHelper {
       core.warning(
         `\x1b[31m❌ Failed to Fetch GitHub Pull Requests: ${error instanceof Error ? error.message : String(error)}\x1b[0m`,
       )
+      if (options?.strict) {
+        throw error
+      }
       return []
     }
   }
 
   private async syncGitLabMergeRequests(options?: {
     includeComments?: boolean
+    strict?: boolean
   }): Promise<PullRequest[]> {
     if (!this.isPullRequestSyncActive()) {
       return []
@@ -209,6 +229,9 @@ export class PullRequestHelper {
       core.warning(
         `\x1b[31m❌ Failed to Fetch GitLab Merge Requests: ${error instanceof Error ? error.message : String(error)}\x1b[0m`,
       )
+      if (options?.strict) {
+        throw error
+      }
       return []
     }
   }
@@ -558,7 +581,12 @@ export class PullRequestHelper {
         : (await this.resolveGitLabRepoUrlOnce()) || undefined
 
     return notes
-      .filter(note => !note.system)
+      .filter(
+        note =>
+          !note.system &&
+          !note.internal &&
+          !(note as { confidential?: boolean }).confidential,
+      )
       .map((note): Comment => ({
         id: note.id,
         body: note.body || '',
