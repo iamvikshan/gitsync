@@ -143,7 +143,13 @@ function scanMarkdownCode(text: string): MarkdownScanResult {
     const { indentCols, firstNonWs } = measureLeadingIndent(inner)
 
     if (quoteDepth > 0) {
-      listStack.length = 0
+      const { indentCols: rawIndentCols } = measureLeadingIndent(line)
+      while (
+        listStack.length > 0 &&
+        rawIndentCols < listStack[listStack.length - 1]!
+      ) {
+        listStack.pop()
+      }
     } else if (!isBlank) {
       while (
         listStack.length > 0 &&
@@ -354,7 +360,10 @@ export function hasSyncMeta(text: string, type?: SyncEntityType): boolean {
   return type ? meta.type === type : true
 }
 
-function stripLeadingNewlines(text: string, maxCount: number): string {
+export function stripLeadingNewlines(
+  text: string,
+  maxCount = Infinity,
+): string {
   let result = text
   for (let i = 0; i < maxCount; i++) {
     if (result.startsWith('\r\n')) {
@@ -368,7 +377,10 @@ function stripLeadingNewlines(text: string, maxCount: number): string {
   return result
 }
 
-function stripTrailingNewlines(text: string, maxCount: number): string {
+export function stripTrailingNewlines(
+  text: string,
+  maxCount = Infinity,
+): string {
   let result = text
   for (let i = 0; i < maxCount; i++) {
     if (result.endsWith('\r\n')) {
