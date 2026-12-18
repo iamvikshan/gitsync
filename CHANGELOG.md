@@ -1,3 +1,35 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+
+## [2.0.0](https://github.com/iamvikshan/gitsync/compare/v1.1.4...v2.0.0) (2026-12-18)
+
+### ⚠ BREAKING CHANGES
+
+* v2.0.0 introduces breaking changes to sync metadata format, direction/auto-enable behavior, and log output:
+  - Sync metadata format (v2): synced issues, PRs, and comments now embed hidden `gitsync:meta` HTML markers and delimited footers. Legacy v1 synced items are auto-migrated in place on first run; ambiguous legacy comment pairs are quarantined instead of duplicated.
+  - Direction & auto-enable rules: branches are no longer auto-enabled for issues-only sync (only when pullRequests.enabled is true); comment sync can now run bidirectionally even when entity sync is one-way.
+  - Repo initialization & confidential guards: newly created GitLab repos are initialized empty (initializeWithReadme: false); GitLab confidential issues and internal notes are excluded by default (fail-closed).
+  - Logging & error reporting: all emoji and ANSI escape codes have been removed from logs, debug groups are gated on ACTIONS_STEP_DEBUG, and fatal errors report through a single top-level core.setFailed boundary.
+
+### Features
+
+* **sync:** decouple bidirectional comment sync from entity sync ([#110](https://github.com/iamvikshan/gitsync/issues/110)) ([eea9494](https://github.com/iamvikshan/gitsync/commit/eea9494ef9e20368b82079c7d6c738f574768f22))
+
+### Bug Fixes
+
+* **sync:** add idempotent sync metadata markers and fix comment sync plumbing ([#109](https://github.com/iamvikshan/gitsync/issues/109)) ([8ab1cfb](https://github.com/iamvikshan/gitsync/commit/8ab1cfb5bbf346458a13a3fd1a33ef8b99d735ee))
+* **sync:** resolve direction guards, projectId URLs, and empty GitLab repo init ([#107](https://github.com/iamvikshan/gitsync/issues/107)) ([f2389bc](https://github.com/iamvikshan/gitsync/commit/f2389bc7e8bf4e7bd3a78d7878a6825aaa6a2bd7))
+
+### Documentation
+
+* **blueprint:** add sync hardening and PR stack blueprint ([#106](https://github.com/iamvikshan/gitsync/issues/106)) ([45db370](https://github.com/iamvikshan/gitsync/commit/45db3701e062e0a437249685bf76f59ab0d355ce))
+
+### CI/CD
+
+* configure git author via git config and finalize v2.0.0 release ([#112](https://github.com/iamvikshan/gitsync/issues/112)) ([5d70249](https://github.com/iamvikshan/gitsync/commit/5d70249d90171adcd8a3d546f73f67b60632d0d0))
+
 # 📦 Changelog
 
 All notable changes to this project will be documented in this file.
