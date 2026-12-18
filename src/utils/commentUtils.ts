@@ -5,6 +5,8 @@ import { GitLabClient } from '../structures/GitLab'
 import {
   closeUnclosedCodeFence,
   formatSyncMeta,
+  hasAnySyncMeta,
+  maskMarkdownCode,
   parseSyncMeta,
   SyncPlatform,
 } from './syncMetadata'
@@ -58,16 +60,20 @@ export class CommentFormatter {
         break
     }
 
+    const safeFormatted = isGitHub
+      ? this.neutralizeGitLabQuickActions(formattedComment)
+      : formattedComment
+
     if (comment.id !== undefined) {
       const marker = formatSyncMeta({
         platform: platformKey,
         type: 'comment',
         id: comment.id,
       })
-      return `${closeUnclosedCodeFence(formattedComment)}\n${marker}`
+      return `${closeUnclosedCodeFence(safeFormatted)}\n${marker}`
     }
 
-    return formattedComment
+    return safeFormatted
   }
 
   /**
@@ -146,6 +152,29 @@ export class CommentFormatter {
   }
 
   /**
+   * Escape prose lines that could execute as GitLab quick actions (e.g. /close, /label)
+   * while leaving multi-segment paths (/api/v1) and fenced/indented code blocks untouched.
+   */
+  static neutralizeGitLabQuickActions(body: string): string {
+    if (!body) return body
+    const normalized = body.replace(/\r\n?/g, '\n')
+    const masked = maskMarkdownCode(normalized)
+    const origLines = normalized.split('\n')
+    const maskedLines = masked.split('\n')
+
+    return origLines
+      .map((line, idx) => {
+        const maskedLine = maskedLines[idx] ?? ''
+        // Only escape when the leading slash is visible in unmasked prose
+        if (/^[ \t]*\/(?=[^\s/]+(?:[ \t]|$))/.test(maskedLine)) {
+          return line.replace(/^([ \t]*)\/(?=[^\s/]+(?:[ \t]|$))/, '$1\\/')
+        }
+        return line
+      })
+      .join('\n')
+  }
+
+  /**
    * Preserve markdown formatting in comments while escaping mentions and refs
    */
   private static preserveMarkdownFormatting(body: string): string {
@@ -182,7 +211,7 @@ export class CommentFormatter {
    * Check if a comment was created by gitsync (prevents echo loops and duplicates)
    */
   static isCommentSynced(commentBody: string): boolean {
-    return parseSyncMeta(commentBody)?.type === 'comment'
+    return hasAnySyncMeta(commentBody, 'comment')
   }
 
   /**

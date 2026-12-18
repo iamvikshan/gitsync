@@ -278,7 +278,12 @@ export class IssueHelper {
         : (await this.resolveGitLabRepoUrlOnce()) || undefined
 
     return notes
-      .filter(note => !note.system)
+      .filter(
+        note =>
+          !note.system &&
+          !note.internal &&
+          !(note as { confidential?: boolean }).confidential,
+      )
       .map((note): Comment => ({
         id: note.id,
         body: note.body || '',

@@ -124,8 +124,12 @@ export class PullRequestHelper {
               body: comment.body || '',
               author: comment.user?.login || '',
               createdAt: comment.created_at,
-              updatedAt: comment.updated_at,
-              sourceUrl: comment.html_url,
+              ...(comment.updated_at !== undefined
+                ? { updatedAt: comment.updated_at }
+                : {}),
+              ...(comment.html_url !== undefined
+                ? { sourceUrl: comment.html_url }
+                : {}),
             })),
           }
         },
@@ -577,7 +581,12 @@ export class PullRequestHelper {
         : (await this.resolveGitLabRepoUrlOnce()) || undefined
 
     return notes
-      .filter(note => !note.system)
+      .filter(
+        note =>
+          !note.system &&
+          !note.internal &&
+          !(note as { confidential?: boolean }).confidential,
+      )
       .map((note): Comment => ({
         id: note.id,
         body: note.body || '',
