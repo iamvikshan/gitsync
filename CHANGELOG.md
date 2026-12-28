@@ -3,6 +3,12 @@
 All notable changes to this project will be documented in this file.
 
 
+## [2.0.2](https://github.com/iamvikshan/gitsync/compare/v2.0.1...v2.0.2) (2026-12-28)
+
+### Bug Fixes
+
+* **gitlab:** match GitHub origin visibility, drop CLA workflow, and install prod-only action deps ([#115](https://github.com/iamvikshan/gitsync/issues/115)) ([03eb338](https://github.com/iamvikshan/gitsync/commit/03eb3384343e3ba9790efc53ceb8a54ae39bd0a7))
+
 ## [2.0.1](https://github.com/iamvikshan/gitsync/compare/v2.0.0...v2.0.1) (2026-12-18)
 
 ### Bug Fixes
