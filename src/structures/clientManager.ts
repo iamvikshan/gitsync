@@ -29,7 +29,14 @@ export class ClientManager {
           `initializing GitLab client for ${config.gitlab?.owner || ''}/${config.gitlab?.repo || ''}`,
         )
       }
-      this.gitlabClient = new GitLabClient(config, getGitLabRepo(config))
+      const resolveVisibility = config.github?.enabled
+        ? () => this.getGitHubClient(config).getVisibility()
+        : undefined
+      this.gitlabClient = new GitLabClient(
+        config,
+        getGitLabRepo(config),
+        resolveVisibility,
+      )
     }
     return this.gitlabClient
   }

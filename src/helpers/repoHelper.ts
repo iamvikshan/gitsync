@@ -8,12 +8,14 @@ const log = createLogger('repo')
 
 type PlatformClient = InstanceType<typeof GitHub> | Gitlab
 type PlatformType = 'github' | 'gitlab'
+type GitLabVisibility = 'private' | 'internal' | 'public'
 
 export class RepoHelper {
   constructor(
     private client: PlatformClient,
     private platform: PlatformType,
     private repo: Repository,
+    private resolveVisibility?: () => Promise<'public' | 'private'>,
   ) {}
 
   async createIfNotExists(): Promise<boolean | number> {
@@ -137,12 +139,38 @@ export class RepoHelper {
         `GitLab project ${this.repo.owner}/${this.repo.repo} not found, creating it`,
       )
 
+      let visibility: GitLabVisibility = 'private'
+      if (this.resolveVisibility) {
+        try {
+          visibility =
+            (await this.resolveVisibility()) === 'public' ? 'public' : 'private'
+        } catch (error) {
+          log.warning(
+            `failed to resolve target visibility for ${this.repo.owner}/${this.repo.repo}, defaulting to private: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          )
+        }
+      }
+
       const namespaceInfo = await this.findGitLabNamespace()
+
+      if (
+        visibility === 'public' &&
+        namespaceInfo?.type === 'group' &&
+        namespaceInfo.visibility &&
+        namespaceInfo.visibility !== 'public'
+      ) {
+        log.warning(
+          `GitLab group ${this.repo.owner} has visibility "${namespaceInfo.visibility}"; clamping new project visibility from "public" to "${namespaceInfo.visibility}"`,
+        )
+        visibility = namespaceInfo.visibility
+      }
 
       const createdProject = await gitlab.Projects.create({
         name: this.repo.repo,
         path: this.repo.repo,
-        visibility: 'private',
+        visibility,
         description:
           'Repository automatically created by gitsync for synchronization',
         initializeWithReadme: false,
@@ -162,7 +190,9 @@ export class RepoHelper {
         throw new Error('Failed to get project ID from created project')
       }
 
-      log.info(`created GitLab project ${this.repo.owner}/${this.repo.repo}`)
+      log.info(
+        `created GitLab project ${this.repo.owner}/${this.repo.repo} (${visibility})`,
+      )
       return createdProject.id
     } catch (error: unknown) {
       const err = error as { response?: { status?: number }; message?: string }
@@ -209,7 +239,7 @@ export class RepoHelper {
   }
 
   private async findGitLabNamespace(): Promise<
-    { id: number; type: 'group' } | undefined
+    { id: number; type: 'group'; visibility?: GitLabVisibility } | undefined
   > {
     try {
       const gitlab = this.client as Gitlab
@@ -219,10 +249,19 @@ export class RepoHelper {
       try {
         const group = await gitlab.Groups.show(configuredOwner)
         if (group?.id) {
+          const rawVis = (group as { visibility?: unknown }).visibility
+          const visibility: GitLabVisibility | undefined =
+            rawVis === 'private' || rawVis === 'internal' || rawVis === 'public'
+              ? rawVis
+              : undefined
           log.debug(
-            `found group namespace: ${configuredOwner} (ID: ${group.id})`,
+            `found group namespace: ${configuredOwner} (ID: ${group.id}${
+              visibility ? `, visibility: ${visibility}` : ''
+            })`,
           )
-          return { id: group.id, type: 'group' }
+          return visibility
+            ? { id: group.id, type: 'group', visibility }
+            : { id: group.id, type: 'group' }
         }
       } catch (error) {
         if (!this.isNotFoundError(error)) {
