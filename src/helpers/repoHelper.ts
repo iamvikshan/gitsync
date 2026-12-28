@@ -9,6 +9,10 @@ const log = createLogger('repo')
 type PlatformClient = InstanceType<typeof GitHub> | Gitlab
 type PlatformType = 'github' | 'gitlab'
 type GitLabVisibility = 'private' | 'internal' | 'public'
+type GitLabNamespaceInfo =
+  | { id: number; type: 'group'; visibility?: GitLabVisibility }
+  | { type: 'personal' }
+  | { type: 'unknown' }
 
 export class RepoHelper {
   constructor(
@@ -124,8 +128,7 @@ export class RepoHelper {
 
       return project.id
     } catch (error: unknown) {
-      const err = error as { response?: { status?: number }; message?: string }
-      if (err?.response?.status === 404 || err?.message?.includes('404')) {
+      if (this.isNotFoundError(error)) {
         return await this.createGitLabProject()
       }
       throw error
@@ -157,7 +160,7 @@ export class RepoHelper {
 
       if (
         visibility === 'public' &&
-        namespaceInfo?.type === 'group' &&
+        namespaceInfo.type === 'group' &&
         namespaceInfo.visibility &&
         namespaceInfo.visibility !== 'public'
       ) {
@@ -165,44 +168,71 @@ export class RepoHelper {
           `GitLab group ${this.repo.owner} has visibility "${namespaceInfo.visibility}"; clamping new project visibility from "public" to "${namespaceInfo.visibility}"`,
         )
         visibility = namespaceInfo.visibility
+      } else if (visibility !== 'private' && namespaceInfo.type === 'unknown') {
+        log.warning(
+          `could not verify target namespace for ${this.repo.owner}/${this.repo.repo}; defaulting new project visibility to "private"`,
+        )
+        visibility = 'private'
       }
 
-      const createdProject = await gitlab.Projects.create({
+      const buildPayload = (targetVisibility: GitLabVisibility) => ({
         name: this.repo.repo,
         path: this.repo.repo,
-        visibility,
+        visibility: targetVisibility,
         description:
           'Repository automatically created by gitsync for synchronization',
         initializeWithReadme: false,
-        issuesAccessLevel: 'enabled',
-        mergeRequestsAccessLevel: 'enabled',
-        wikiAccessLevel: 'disabled',
-        snippetsAccessLevel: 'disabled',
-        containerRegistryAccessLevel: 'disabled',
+        issuesAccessLevel: 'enabled' as const,
+        mergeRequestsAccessLevel: 'enabled' as const,
+        wikiAccessLevel: 'disabled' as const,
+        snippetsAccessLevel: 'disabled' as const,
+        containerRegistryAccessLevel: 'disabled' as const,
         onlyAllowMergeIfPipelineSucceeds: false,
         onlyAllowMergeIfAllDiscussionsAreResolved: false,
-        ...(namespaceInfo?.type === 'group' && {
+        ...(namespaceInfo.type === 'group' && {
           namespaceId: namespaceInfo.id,
         }),
       })
+
+      let finalVisibility = visibility
+      let createdProject
+      try {
+        createdProject = await gitlab.Projects.create(
+          buildPayload(finalVisibility),
+        )
+      } catch (createError) {
+        if (
+          finalVisibility !== 'private' &&
+          this.isVisibilityRestrictionError(createError)
+        ) {
+          log.warning(
+            `GitLab rejected visibility "${finalVisibility}" for ${this.repo.owner}/${this.repo.repo}; retrying as "private"`,
+          )
+          finalVisibility = 'private'
+          createdProject = await gitlab.Projects.create(buildPayload('private'))
+        } else {
+          throw createError
+        }
+      }
 
       if (!createdProject?.id) {
         throw new Error('Failed to get project ID from created project')
       }
 
       log.info(
-        `created GitLab project ${this.repo.owner}/${this.repo.repo} (${visibility})`,
+        `created GitLab project ${this.repo.owner}/${this.repo.repo} (${finalVisibility})`,
       )
       return createdProject.id
     } catch (error: unknown) {
-      const err = error as { response?: { status?: number }; message?: string }
-      if (err?.response?.status === 403) {
+      const status = this.getErrorStatus(error)
+      const err = error as { message?: string }
+      if (status === 403) {
         throw new Error(
           `Insufficient permissions to create project ${this.repo.owner}/${this.repo.repo}. ` +
             'Ensure your token has the required "api" scope.',
           { cause: error },
         )
-      } else if (err?.response?.status === 400) {
+      } else if (status === 400) {
         throw new Error(
           `Project name "${this.repo.repo}" conflicts or validation failed. ` +
             'This typically means the project exists but is inaccessible due to permissions.',
@@ -219,28 +249,88 @@ export class RepoHelper {
     }
   }
 
-  private isNotFoundError(error: unknown): boolean {
+  private getErrorStatus(error: unknown): number | undefined {
     const err = error as {
       status?: number
       response?: { status?: number }
       cause?: { status?: number; response?: { status?: number } }
-      message?: string
     }
-    const status =
-      err?.response?.status ??
+    return (
       err?.cause?.response?.status ??
-      err?.status ??
-      err?.cause?.status
-    if (status === 404) {
+      err?.response?.status ??
+      err?.cause?.status ??
+      err?.status
+    )
+  }
+
+  private hasVisibilityValidationKey(value: unknown): boolean {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      return false
+    }
+    const record = value as Record<string, unknown>
+    if ('visibility_level' in record || 'visibility' in record) {
       return true
     }
+    return (
+      this.hasVisibilityValidationKey(record.message) ||
+      this.hasVisibilityValidationKey(record.error)
+    )
+  }
+
+  private isVisibilityRestrictionError(error: unknown): boolean {
+    const status = this.getErrorStatus(error)
+    if (status !== 400 && status !== 403) {
+      return false
+    }
+
+    const err = error as {
+      description?: unknown
+      message?: unknown
+      cause?: { description?: unknown }
+    }
+
+    const candidates = [
+      err?.cause?.description,
+      err?.description,
+      err?.message,
+    ].filter(
+      (value): value is string => typeof value === 'string' && value.length > 0,
+    )
+
+    const restrictionPattern =
+      /\bvisibility(?:_level)?\b[^.\n]*(?:restricted|not allowed|cannot be|forbidden|disabled)|(?:restricted|not allowed|cannot be|forbidden|disabled)[^.\n]*\bvisibility(?:_level)?\b/i
+
+    for (const text of candidates) {
+      const trimmed = text.trim()
+      if (trimmed.startsWith('{')) {
+        try {
+          const parsed: unknown = JSON.parse(trimmed)
+          if (this.hasVisibilityValidationKey(parsed)) {
+            return true
+          }
+        } catch {
+          // fall through to text match
+        }
+      }
+      if (restrictionPattern.test(text)) {
+        return true
+      }
+    }
+
+    return false
+  }
+
+  private isNotFoundError(error: unknown): boolean {
+    const status = this.getErrorStatus(error)
+    if (status !== undefined) {
+      return status === 404
+    }
+    const err = error as { message?: string }
     const msg = (err?.message || String(error)).toLowerCase()
     return msg.includes('404') || msg.includes('not found')
   }
 
-  private async findGitLabNamespace(): Promise<
-    { id: number; type: 'group'; visibility?: GitLabVisibility } | undefined
-  > {
+  private async findGitLabNamespace(): Promise<GitLabNamespaceInfo> {
     try {
       const gitlab = this.client as Gitlab
       const configuredOwner = this.repo.owner.trim()
@@ -270,7 +360,7 @@ export class RepoHelper {
               error instanceof Error ? error.message : String(error)
             }), using default namespace`,
           )
-          return undefined
+          return { type: 'unknown' }
         }
         log.debug(
           `${configuredOwner} is not a group, checking personal namespace: ${error}`,
@@ -294,7 +384,7 @@ export class RepoHelper {
           configuredOwner.toLowerCase()
         ) {
           log.debug(`using personal namespace for user ${configuredOwner}`)
-          return undefined
+          return { type: 'personal' }
         }
 
         // Owner doesn't match the authenticated user and isn't a group
@@ -309,7 +399,7 @@ export class RepoHelper {
       log.warning(
         `Could not determine namespace for ${this.repo.owner}, using default namespace`,
       )
-      return undefined
+      return { type: 'unknown' }
     } catch (error) {
       if (
         error instanceof Error &&
@@ -322,7 +412,7 @@ export class RepoHelper {
           error instanceof Error ? error.message : 'Unknown error'
         }, using default namespace`,
       )
-      return undefined
+      return { type: 'unknown' }
     }
   }
 }
