@@ -50,7 +50,11 @@ export class GitLabClient implements IClient {
   private perms: PermsHelper
   private projectCreator: RepoHelper
 
-  constructor(config: Config, repo: Repository) {
+  constructor(
+    config: Config,
+    repo: Repository,
+    resolveVisibility?: () => Promise<'public' | 'private'>,
+  ) {
     this.config = config
     this.repo = repo
     if (!config.gitlab?.token) {
@@ -111,7 +115,12 @@ export class GitLabClient implements IClient {
       this.config,
       () => this.getProjectId(),
     )
-    this.projectCreator = new RepoHelper(this.gitlab, 'gitlab', this.repo)
+    this.projectCreator = new RepoHelper(
+      this.gitlab,
+      'gitlab',
+      this.repo,
+      resolveVisibility,
+    )
     this.projectId = config.gitlab.projectId || null
 
     log.debug('client initialized')

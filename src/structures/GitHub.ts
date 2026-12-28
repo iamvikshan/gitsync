@@ -83,6 +83,25 @@ export class GitHubClient implements IClient {
     }
   }
 
+  async getVisibility(): Promise<'public' | 'private'> {
+    try {
+      const { data } = await this.octokit.rest.repos.get({
+        owner: this.repo.owner,
+        repo: this.repo.repo,
+      })
+      return typeof data.private === 'boolean' && !data.private
+        ? 'public'
+        : 'private'
+    } catch (error) {
+      log.warning(
+        `failed to determine GitHub repository visibility for ${this.repo.owner}/${this.repo.repo}, defaulting to private: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      )
+      return 'private'
+    }
+  }
+
   async updateRepositoryDescription(description: string): Promise<void> {
     try {
       await this.octokit.rest.repos.update({

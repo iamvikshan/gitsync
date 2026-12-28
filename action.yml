@@ -31,6 +31,10 @@ runs:
       uses: iamvikshan/.github/.github/actions/bun@main
       with:
         working-directory: ${{ github.action_path }}
+        install-args: |
+          --production
+          --frozen-lockfile
+          --ignore-scripts
 
     - name: Run Advanced Git Sync
       shell: bash
